@@ -835,7 +835,21 @@ async function handleAdminMessage(m, env) {
   if (!uid && m.reply_to_message) {
     uid = await env.STATE.get(`mp:${env.ADMIN_CHAT_ID}:${m.reply_to_message.message_id}`);
   }
-  if (!uid) return;
+  if (!uid) {
+    // Mode A: the admin's private chat doubles as the console. Tell the admin why a plain
+    // message was not relayed instead of failing silently; groups stay quiet (admins chat there).
+    if (m.chat.type === 'private') {
+      await tg(env, 'sendMessage', {
+        chat_id: m.chat.id,
+        text: '🛠 这是管理端控制台，普通消息不会转发给任何用户。\n'
+          + '回复用户：长按转发来的消息 → Reply。\n'
+          + '测试用户端：请用另一个 Telegram 账号，或改用私有群作为管理端（方式 B）。\n\n'
+          + 'Admin console: plain messages are not relayed. Reply to a relayed message to answer a user.',
+        reply_to_message_id: m.message_id,
+      });
+    }
+    return;
+  }
   await relayToUser(m, env, Number(uid));
 }
 

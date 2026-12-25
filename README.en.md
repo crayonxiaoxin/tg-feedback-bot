@@ -26,7 +26,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
 - **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
-- **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus an 18-step end-to-end smoke test.
+- **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus a 19-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
 
 ## Features
@@ -115,7 +115,7 @@ Requirements: a Cloudflare account and a Telegram bot. Route 3.1 is entirely bro
 4. To answer, **long-press / right-click the relayed message → Reply** and type your reply. The user receives it.
 
 > **Notes**
-> - This chat becomes the admin side only: plain messages you type are not treated as replies. You **must use Reply**; otherwise the bot ignores them (silently).
+> - This chat becomes the admin side only: plain messages you type are not treated as replies (the bot answers with a hint and relays nothing). You **must use Reply**.
 > - The chat can no longer act as a user side — test with another account or a friend.
 > - No topics involved; keep `TOPICS` at its default `auto` (a private chat is detected as non-forum).
 
@@ -362,7 +362,7 @@ npm test
 | Suite | Coverage |
 |---|---|
 | `tests/run.mjs` | 20 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, normalization bypasses, keywords and regex, layer precedence |
-| `tests/smoke.mjs` | 18-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
+| `tests/smoke.mjs` | 19-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.
 
@@ -371,7 +371,7 @@ Run the tests before changing rules, wordlists, or layer order, and keep `inspec
 <details>
 <summary><b>Mode A: typing in the private chat does nothing</b></summary>
 
-In private mode the bot cannot tell who a fresh message is meant for, so you **must use Telegram's Reply**: long-press / right-click the relayed user message → Reply → type. A brand new message is ignored without an error. Also verify `ADMIN_CHAT_ID` holds your numeric uid (not the bot's id, no `-100` prefix); send `/id` to the bot to check the reported `chat_id`.
+In private mode the bot cannot tell who a fresh message is meant for, so you **must use Telegram's Reply**: long-press / right-click the relayed user message → Reply → type. A brand new message is not relayed; the bot replies with a hint explaining to use Reply. Also verify `ADMIN_CHAT_ID` holds your numeric uid (not the bot's id, no `-100` prefix); send `/id` to the bot to check the reported `chat_id`.
 </details>
 
 <details>

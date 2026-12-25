@@ -263,6 +263,23 @@ await step('admin reply inside the user topic is relayed back', async () => {
   assert.equal(copied.payload.message_id, 201);
 });
 
+await step('admin plain message in a private console gets a hint, not relayed', async () => {
+  const privateEnv = { ...env, ADMIN_CHAT_ID: '9001', TOPICS: 'off' };
+  const msg = {
+    message_id: 301,
+    date: 1,
+    chat: { id: 9001, type: 'private' },
+    from: { id: 9001, is_bot: false, first_name: 'Admin' },
+    text: '在吗',
+  };
+  await post({ message: msg }, { env: privateEnv });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 0, 'nothing relayed');
+  const hint = calls.find((c) => c.method === 'sendMessage');
+  assert.ok(hint, 'hint sent');
+  assert.equal(hint.payload.chat_id, 9001);
+  assert.match(hint.payload.text, /管理端/);
+});
+
 await step('admin /ban <uid> bans the user', async () => {
   await post({ message: adminMsg(202, '/ban 1001') });
   assert.equal(await kv.get('bn:1001'), '1');
