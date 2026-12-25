@@ -78,7 +78,7 @@ flowchart TD
     VER -- "是" --> INSPECT["inspect() 静态规则层<br/>转发 / via_bot / 媒体 / 链接 / 关键词"]
     INSPECT -- "drop" --> DROP
     INSPECT -- "review" --> REV["待审卡片<br/>✅ 放行 · 🚫 拉黑"]
-    INSPECT -- "pass" --> DUP{"重复文案?<br/>≥3 个不同用户发送"}
+    INSPECT -- "pass" --> DUP{"重复文案?<br/>已有 3 个不同用户发过"}
     DUP -- "是" --> REV
     DUP -- "否" --> PASS["copyMessage 到管理端<br/>私聊 / 私有群 / 私有群话题"]
     PASS --> REPLY["管理员回复"]
@@ -99,7 +99,7 @@ flowchart TD
 | 6 | 媒体 | 命中的媒体类型（`photo`、`video`、`sticker` 等） | `drop` | `MEDIA_BLOCK` |
 | 7 | 链接 | `url` / `text_link` / `mention` / `phone_number` 实体，或域名、`t.me`、`@username` 正则 | `review` | `LINK_POLICY=review\|drop\|off` |
 | 8 | 关键词 | 本地词 + 动态词 + 远程词表，归一化后匹配；`re:` 前缀按正则匹配原文 | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
-| 9 | 重复文案 | 归一化后长度 ≥ 8 的文本，被 `DUP_THRESHOLD` 个不同用户发送 | `review` | `DUP_THRESHOLD`（`0` 关闭） |
+| 9 | 重复文案 | 归一化后长度 ≥ 8 的文本，已有 `DUP_THRESHOLD` 个不同用户发过时，下一个不同用户发送即触发 | `review` | `DUP_THRESHOLD`（`0` 关闭） |
 | 10 | 放行 | 以上均未命中 | `pass` | — |
 
 > 归一化流程：`NFKC` 折叠 → 去除零宽/方向控制字符 → 去除变体选择符 → 去除 emoji → 转小写 → 去除空白。用于绕过词表的"加\u200bV""加 V""加⚡V"都会被折叠成同一串。
@@ -219,18 +219,62 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&sec
 
 </details>
 
-返回 `"ok":true` 即成功。确认状态：
+返回 `"ok":true` 即成功。然后用 5 分钟按下面的表过一遍自检。
 
-```bash
-curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
-```
+### 5. 部署后自检
 
-然后按你选的模式验证：
+按顺序做：① ② 不用发消息就能排掉大部分配置问题；③ ④ 需要一个**第二个 Telegram 账号**（没有就临时把 `ADMIN_CHAT_ID` 改成某个私有群 id，自己的私聊立刻变成用户端，测完改回）。
 
-- 方式 A：用另一个 Telegram 账号给机器人发 `/start`，答完算术题再发一句消息，你的私聊里应出现这条转发；回复它，对方应收到回信。
-- 方式 B：在管理群里给该用户的话题（或对转发消息的回复）发一句话，对方应收到回信。
+**① 配置是否生效**
 
-### 5. 从 Livegram 迁移
+| 检查 | 怎么做 | 预期 | 不符时 |
+|---|---|---|---|
+| Worker 在线 | 打开 `https://<worker>.workers.dev` | 显示 `tg-feedback-bot ok` | 地址不对，去 Worker 页面复制实际地址 |
+| `WEBHOOK_SECRET` 已生效 | `curl -i -X POST https://<worker>.workers.dev -d '{}'` | `403 forbidden` | 返回 `200 OK`：Secret 没保存上或改完没点 **Deploy**；此时任何人都能伪造更新，必须修 |
+| Secret 值一致 | 上条命令加上 `-H "X-Telegram-Bot-Api-Secret-Token: <你的值>" -H 'content-type: application/json' -d '{"update_id":1}'` | `200 OK` | `403`：两边值不一致（留意首尾空格），改 Secret 或重新 `setWebhook` |
+| Webhook 状态 | `getWebhookInfo` | `url` 是 Worker 地址，`pending_update_count` 为 0，没有 `last_error_message` | `Wrong response 403` → secret 不一致；`Wrong response 500` → 缺变量，看下条 |
+| 绑定与变量 | Worker → **Settings → Bindings**、**Variables and Secrets** | 有 `STATE` → KV；`ADMIN_CHAT_ID`、`BOT_TOKEN`、`WEBHOOK_SECRET` 三项齐全 | 缺 `STATE` 按 3.1 末段手动建 KV 补 id；缺变量补加后再点 **Deploy** |
+
+**② 管理端能收能发**（方式 A 在自己的私聊里发，方式 B 在群里发）
+
+| 发送 | 预期 |
+|---|---|
+| `/id` | 回复 `chat_id: …`、`thread_id: -`、`user_id: …`；`chat_id` 必须和 `ADMIN_CHAT_ID` 完全一致 |
+| `/stats` | `📊 今日 (…, UTC+8) 放行 0 · 待审 0 · 拦截 0`（刚部署应为 0） |
+| `/help` | 命令列表 |
+
+三条都没回应（且 ① 全部通过）：`ADMIN_CHAT_ID` 填错（最常见是填成了 bot 的 id，或 uid 前多了 `-`）；方式 B 还可能是没关 Group Privacy。
+
+**③ 双向链路**（第二个账号）
+
+| 步骤 | 用户做什么 | 管理端应看到 | 用户端应收到 |
+|---|---|---|---|
+| 1 | 发 `/start` | 无 | 欢迎语 + 一道算术题（4 个按钮） |
+| 2 | 点对答案 | 无 | 卡片变为 `✅ 验证通过，请重新发送你的消息`（连错 3 次锁 1 小时，`/reset <uid>` 立即解锁） |
+| 3 | 发一句普通文字 | 一条来自 bot 的消息，下方带 `👤 昵称 · uid` 按钮（话题模式则出现在该用户的 topic 里） | — |
+| 4 | — | **长按/右键第 3 步那条消息 → Reply**，回一句话 | 收到这条回复（来自 bot，看不到你的账号） |
+| 5 | 发图片或文件 | 同样被转发（媒体默认全放行） | — |
+| 6 | 发 `/xxx`（非 `/start`） | 无 | 无 |
+
+**④ 风控逐层验证**（第二个账号，每步后在管理端发 `/stats` 看计数和原因码）
+
+| 操作 | 预期 | `/stats` |
+|---|---|---|
+| 转发一条频道或别的聊天的消息 | 管理端无反应（默认 `BLOCK_FORWARD=drop`） | `拦截` 原因 `forward` |
+| 发 `看看 https://example.com` | 管理端先出现 `⚠️ 待审 · 原因: link` 卡片（✅ 放行 / 🚫 拉黑），下面紧跟原消息 | `待审` 原因 `link` |
+| 点 ✅ 放行 / 🚫 拉黑 | 卡片变成 `✅ 已放行 <uid>` / `🚫 已拉黑 <uid>`；拉黑后该用户发什么都无反应 | 拉黑后 `拦截` 原因 `banned` |
+| 管理端发 `/addkw 代刷`，用户发 `专业代刷`（在“代”和“刷”之间插一个零宽字符再发） | 无反应（先归一化再匹配） | `拦截` 原因 `kw` |
+| 未验证用户发普通消息 | 只有验证题，不转发 | `拦截` 原因 `verify` |
+| 1 分钟内连发 46 条以上 | 第 46 条起不再转发，用户只收到一次 `⏳ 发送太快了` | `拦截` 原因 `rate` |
+| 多个不同账号发同一段 ≥8 字文案 | 已有 3 个不同账号发过后，第 4 个进待审（同一人重复发不计数） | `待审` 原因 `dup` |
+
+**⑤ 收尾**
+
+- 日志：Worker → **Logs → Begin log stream**（或 `npx wrangler tail`），发消息时应能看到请求；异常会打印 `TG_ERR`、`DELIVER_FAIL`、`HANDLER_ERR`。
+- KV：**Storage & Databases → KV → STATE** 里，跑过消息后应有 `st:<日期>`（当日统计）、`v:<uid>`（验证有效期）、`un:<uid>`（昵称）、`mp:<ADMIN_CHAT_ID>:<msg_id>`（话题模式是 `tu:` / `tp:`）；`bn:<uid>` 只在拉黑后出现。KV 里不存消息正文。
+- 清掉自检痕迹：`/unban <uid>`、`/reset <uid>`、`/delkw 代刷`；临时改过 `ADMIN_CHAT_ID` 记得改回并点 **Deploy**。
+
+### 6. 从 Livegram 迁移
 
 同一个 bot token 只能有一个消费者（webhook 或 `getUpdates`），迁移前先切断旧链路：
 
@@ -265,7 +309,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `VERIFY_TTL_DAYS` | `30` | 验证通过后的有效期（天） |
 | `VERIFY_MAX_FAILS` | `3` | 连续答错多少次触发锁定 |
 | `VERIFY_LOCK_MIN` | `60` | 锁定时长（分钟） |
-| `DUP_THRESHOLD` | `3` | 同一段文案被多少不同用户发送后转待审；`0` 关闭 |
+| `DUP_THRESHOLD` | `3` | 同一段文案已有多少个不同用户发过后，下一个不同用户发送即转待审（同一人重复发不计数）；`0` 关闭 |
 | `MEDIA_BLOCK` | 空 | 禁止的媒体类型，逗号分隔：`photo,video,animation,document,audio,voice,video_note,sticker` |
 
 最小可用配置：方式 A 只填 `ADMIN_CHAT_ID`、`BOT_TOKEN`、`WEBHOOK_SECRET` 三项即可，其余全部用默认值；方式 B 再加上 `ADMIN_IDS`（限制谁能操作，可选）。想收紧风控就按上表加，例如 `MEDIA_BLOCK = sticker` 禁止贴纸。

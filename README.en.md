@@ -60,7 +60,7 @@ flowchart TD
     VER -- "yes" --> INSPECT["inspect() static layers<br/>forward / via_bot / media / links / keywords"]
     INSPECT -- "drop" --> DROP
     INSPECT -- "review" --> REV["Review card<br/>Allow / Ban"]
-    INSPECT -- "pass" --> DUP{"Duplicate text?<br/>3+ distinct users"}
+    INSPECT -- "pass" --> DUP{"Duplicate text?<br/>already sent by 3 distinct users"}
     DUP -- "yes" --> REV
     DUP -- "no" --> PASS["copyMessage to admin side<br/>private chat / private group / group topic"]
     PASS --> REPLY["Admin replies"]
@@ -79,7 +79,7 @@ flowchart TD
 | 6 | Media kinds | configured blocked kinds (`photo`, `video`, `sticker`, …) | `drop` | `MEDIA_BLOCK` |
 | 7 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex | `review` | `LINK_POLICY=review\|drop\|off` |
 | 8 | Keywords | local + dynamic + remote wordlists after normalization; `re:` entries match raw text | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
-| 9 | Duplicate text | normalized text ≥ 8 chars sent by `DUP_THRESHOLD` distinct users | `review` | `DUP_THRESHOLD` (`0` disables) |
+| 9 | Duplicate text | normalized text ≥ 8 chars already sent by `DUP_THRESHOLD` distinct users; the next distinct sender triggers | `review` | `DUP_THRESHOLD` (`0` disables) |
 | 10 | Pass | nothing matched | `pass` | — |
 
 > Normalization: `NFKC` fold → strip zero-width / bidi controls → strip variation selectors → strip emoji → lowercase → remove whitespace. Tricks like `加\u200bV`, `加 V`, or `加⚡V` collapse to the same string before matching.
@@ -198,12 +198,62 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&sec
 
 </details>
 
-Expect `"ok":true`. Check with `getWebhookInfo`. Then verify according to your mode:
+Expect `"ok":true`, then spend five minutes on the checklist below.
 
-- Mode A: from another Telegram account, send `/start`, solve the captcha, send a message. It should appear in your private chat with the bot; reply to it and the user should receive your answer.
-- Mode B: in the admin group, reply to the relayed message or type in the user's topic; the user should receive your answer.
+### 5. Post-deploy checklist
 
-### 5. Migrating from Livegram
+Work top to bottom: ① and ② need no messages and catch most misconfigurations; ③ and ④ need a **second Telegram account** (no second account? temporarily set `ADMIN_CHAT_ID` to a private group id — your own private chat becomes a user chat, switch back afterwards).
+
+**① Did the configuration land?**
+
+| Check | How | Expected | If not |
+|---|---|---|---|
+| Worker is live | open `https://<worker>.workers.dev` | `tg-feedback-bot ok` | wrong host; copy the real URL from the Worker page |
+| `WEBHOOK_SECRET` is active | `curl -i -X POST https://<worker>.workers.dev -d '{}'` | `403 forbidden` | `200 OK` means the secret was not saved or **Deploy** was not clicked — anyone could forge updates, fix it |
+| Secret matches | same command plus `-H "X-Telegram-Bot-Api-Secret-Token: <your value>" -H 'content-type: application/json' -d '{"update_id":1}'` | `200 OK` | `403`: the two values differ (watch whitespace); change the secret or re-run `setWebhook` |
+| Webhook state | `getWebhookInfo` | `url` is the Worker URL, `pending_update_count` 0, no `last_error_message` | `Wrong response 403` → secret mismatch; `Wrong response 500` → missing variable, see next row |
+| Bindings and variables | Worker → **Settings → Bindings**, **Variables and Secrets** | `STATE` → KV; `ADMIN_CHAT_ID`, `BOT_TOKEN`, `WEBHOOK_SECRET` all present | no `STATE`: create a KV by hand and add its id as described at the end of 3.1; missing variables: add them and click **Deploy** |
+
+**② Admin side works** (Mode A: send in your private chat with the bot; Mode B: in the group)
+
+| Send | Expected |
+|---|---|
+| `/id` | `chat_id: …`, `thread_id: -`, `user_id: …`; `chat_id` must equal `ADMIN_CHAT_ID` exactly |
+| `/stats` | `📊 今日 (…, UTC+8) 放行 0 · 待审 0 · 拦截 0` (all zero right after deploy) |
+| `/help` | the command list |
+
+No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often the bot's id, or a uid with a stray leading `-`); in Mode B it can also be Group Privacy still enabled.
+
+**③ Two-way relay** (second account)
+
+| # | User does | Admin sees | User receives |
+|---|---|---|---|
+| 1 | `/start` | nothing | welcome text + one arithmetic question (4 shuffled buttons) |
+| 2 | taps the right answer | nothing | the card turns into `✅ 验证通过，请重新发送你的消息` (3 wrong answers lock for 1 hour; `/reset <uid>` unlocks immediately) |
+| 3 | sends a plain text | a message from the bot with a `👤 name · uid` button (in topic mode it lands in that user's topic) | — |
+| 4 | — | **long-press / right-click the step-3 message → Reply**, type an answer | receives that answer (from the bot; your account stays hidden) |
+| 5 | sends a photo or file | relayed the same way (media allowed by default) | — |
+| 6 | sends `/xxx` (not `/start`) | nothing | nothing |
+
+**④ Filter layers** (second account; after each step send `/stats` on the admin side to see counters and reason codes)
+
+| Action | Expected | `/stats` |
+|---|---|---|
+| Forward a channel or other-chat message | nothing on the admin side (default `BLOCK_FORWARD=drop`) | `拦截`, reason `forward` |
+| Send `看看 https://example.com` | a `⚠️ 待审 · 原因: link` card (✅ 放行 / 🚫 拉黑) followed by the copied message | `待审`, reason `link` |
+| Tap ✅ Allow / 🚫 Ban | card turns into `✅ 已放行 <uid>` / `🚫 已拉黑 <uid>`; a banned user gets no reaction at all | after ban: `拦截`, reason `banned` |
+| `/addkw 代刷` on the admin side, then send `专业代刷` with a zero-width char between `代` and `刷` | nothing (normalized before matching) | `拦截`, reason `kw` |
+| An unverified user sends a plain message | only the captcha again, nothing relayed | `拦截`, reason `verify` |
+| Send 46+ messages within one minute | from the 46th nothing is relayed; the user gets one `⏳ 发送太快了` | `拦截`, reason `rate` |
+| Several distinct accounts send the same ≥8-char text | after 3 distinct accounts, the 4th goes to review (repeats by the same account don't count) | `待审`, reason `dup` |
+
+**⑤ Wrap up**
+
+- Logs: Worker → **Logs → Begin log stream** (or `npx wrangler tail`); requests should show up, errors appear as `TG_ERR`, `DELIVER_FAIL`, `HANDLER_ERR`.
+- KV: under **Storage & Databases → KV → STATE** you should find `st:<date>` (daily stats), `v:<uid>` (verification expiry), `un:<uid>` (display name), `mp:<ADMIN_CHAT_ID>:<msg_id>` (or `tu:` / `tp:` in topic mode); `bn:<uid>` appears only after a ban. No message bodies are stored.
+- Clean up: `/unban <uid>`, `/reset <uid>`, `/delkw 代刷`; if you temporarily changed `ADMIN_CHAT_ID`, switch it back and click **Deploy**.
+
+### 6. Migrating from Livegram
 
 A bot token can only have one consumer. Unbind the bot in `@LivegramBot`, or `/revoke` in `@BotFather` and update `BOT_TOKEN`. Then drop the old webhook and register the new one:
 
@@ -233,7 +283,7 @@ All variables are set in the Worker under **Settings → Variables and Secrets**
 | `VERIFY_TTL_DAYS` | `30` | Verification validity in days |
 | `VERIFY_MAX_FAILS` | `3` | Wrong answers before lockout |
 | `VERIFY_LOCK_MIN` | `60` | Lockout length in minutes |
-| `DUP_THRESHOLD` | `3` | Distinct users sending the same text before it goes to review; `0` disables |
+| `DUP_THRESHOLD` | `3` | Distinct users who must have sent the same text before the next distinct sender goes to review (repeats by one account do not count); `0` disables |
 | `MEDIA_BLOCK` | empty | Blocked media kinds, comma separated: `photo,video,animation,document,audio,voice,video_note,sticker` |
 
 Minimal setup: Mode A only needs `ADMIN_CHAT_ID`, `BOT_TOKEN` and `WEBHOOK_SECRET` — everything else can stay on the defaults. Mode B adds `ADMIN_IDS` (optional, restricts who may operate). To tighten filtering, add entries from the table above, e.g. `MEDIA_BLOCK = sticker`.
