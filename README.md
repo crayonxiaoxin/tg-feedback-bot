@@ -149,9 +149,48 @@ flowchart TD
 
 ### 3. 部署 Worker
 
-两种方式任选其一：**Wrangler CLI**（方便后续更新）或 **Cloudflare Dashboard 手工部署**（不装任何本地工具）。功能完全一样。
+三条路线任选其一，部署出来的 Worker 功能完全一样：
 
-#### 3.1 用 Wrangler CLI（推荐）
+| 路线 | 本地要装东西 | 后续更新 | 适合 |
+|---|---|---|---|
+| **3.1 Dashboard 连接 GitHub 仓库** | 不需要 | `git push` 自动部署，或直接在 GitHub 网页改 | 推荐，免复制粘贴 |
+| 3.2 Wrangler CLI | 需要 Node 18+ | 本地 `wrangler deploy` | 习惯命令行、想本地调试 |
+| 3.3 Dashboard 粘贴代码 | 不需要 | 每次手动重新粘贴 | 不想把仓库连到 Cloudflare |
+
+#### 3.1 用 Dashboard 连接 GitHub 仓库（推荐，自动部署）
+
+Cloudflare 会直接拉取仓库里的 `worker.js` 和 `wrangler.toml` 来构建，所以**不用复制代码**，之后每次提交都会自动重新部署。
+
+1. **创建 KV 命名空间**  
+   Dashboard 左侧 **Storage & Databases → KV**（部分界面写作 *Workers KV*）→ **Create instance**，名称随意，例如 `tg-feedback-bot-state`。创建成功后复制它的 **Namespace ID**（一串 32 位十六进制字符，不是名称）。
+2. **在 GitHub 上填好 `wrangler.toml`**  
+   点开仓库里的 `wrangler.toml` → 编辑 → 提交（或本地改完 `git push`）：
+
+   ```toml
+   [[kv_namespaces]]
+   binding = "STATE"
+   id = "把第 1 步的 Namespace ID 粘到这里"
+
+   [vars]
+   ADMIN_CHAT_ID = "123456789"   # 方式 A 填你的 uid；方式 B 填 -100… 群 id
+   ```
+
+   其余 `[vars]` 按需修改，不写就是代码默认值。**不要把 `BOT_TOKEN`、`WEBHOOK_SECRET` 写进这个文件。**  
+   （KV namespace id 和 `ADMIN_CHAT_ID` 都不是凭据，提交到公开仓库没有安全风险；介意公开自己的 uid 的话，可以把 `ADMIN_CHAT_ID` 那行从 `[vars]` 删掉，改为在面板里以 Secret/Text 类型添加，同名不能同时存在于两边。）
+3. **导入仓库**  
+   Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → 授权 GitHub，选择 **你自己名下的仓库**（别人复刻时先 Fork，因为第 2 步要提交自己的配置）。  
+   - **Root directory** 留空（本仓库根目录就是项目根）；若你把项目放在子目录，就填该子目录。
+   - **Build command** 留空（没有构建步骤）；**Deploy command** 保持默认 `npx wrangler deploy`，非生产分支保持 `npx wrangler versions upload`。
+   - 注意 Worker 名称取自 `wrangler.toml` 的 `name = "tg-feedback-bot"`。如果账号里已经有一个同名 Worker（例如之前手工建过），先改名或删掉，否则会冲突。
+4. **添加两个 Secret**  
+   首次构建完成后，进入该 Worker → **Settings → Variables and Secrets** → 添加 `BOT_TOKEN` 和 `WEBHOOK_SECRET`，类型都选 **Secret**。保存后按提示 **Deploy**（或随便推一次提交）让它们生效。
+5. **绑定 Webhook**：见下面第 4 步。
+
+之后每次 `git push` 到 `main` 都会自动部署；改风控规则、词表或 `[vars]` 都只要提交即可。推送到其它分支会走非生产分支流程，不影响线上。
+
+> **为什么变量要写在 `wrangler.toml` 里**：`wrangler deploy` 会用配置文件里的 `[vars]` 覆盖面板里的**明文变量**，但不会动 **Secret**。所以明文配置（`ADMIN_CHAT_ID`、`BLOCK_FORWARD`…）统一放 `wrangler.toml` 提交，面板里只留 `BOT_TOKEN`、`WEBHOOK_SECRET` 两个 Secret，两边就不打架。
+
+#### 3.2 用 Wrangler CLI
 
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
@@ -171,7 +210,7 @@ wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
 wrangler deploy
 ```
 
-#### 3.2 用 Cloudflare Dashboard 手工部署（无需命令行）
+#### 3.3 用 Dashboard 粘贴代码（无需命令行、不连仓库）
 
 全程在浏览器里完成。注意 Dashboard 部署**不会读取仓库里的 `wrangler.toml`**：KV 绑定、变量和 Secret 都在面板里单独配置；除必填项外的变量不配就使用代码默认值。
 
@@ -194,19 +233,7 @@ wrangler deploy
    其余变量（`BLOCK_FORWARD`、`LINK_POLICY`、`VERIFY` 等）按需添加为 Text，不添加即用默认值。全部改完后同样点 **Deploy**。
 5. **绑定 Webhook**：按下面第 4 步操作（没有命令行时可用其中的浏览器方式）。
 
-> **后续怎么更新**：Dashboard 部署的代码和仓库没有关联，仓库更新后需要重新粘贴 `worker.js` 并 **Deploy**；每次改动绑定、变量或 Secret 也都要再点一次 **Deploy** 才会生效。  
-> 可以改用下面 3.3 的 Git 集成，之后 `git push` 自动部署。
-
-#### 3.3 用 Dashboard 连接 GitHub 仓库（自动部署，可选）
-
-仓库里的 `wrangler.toml` 已经写好 KV 绑定和默认变量，适合走这条路：
-
-1. 在 GitHub 网页上编辑 `wrangler.toml`：把 `[[kv_namespaces]]` 的 `id` 换成你的 KV namespace id（在 **Storage & Databases → KV** 里能看到），把 `ADMIN_CHAT_ID` 填上；提交。随后在 **Storage & Databases → KV → 你的 namespace** 里确认该 id 可用。
-2. Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → 连接 GitHub 并选择 `crayonxiaoxin/tg-feedback-bot`（或你的 fork）。
-3. 构建设置保持默认（无需构建步骤，部署命令为 `npx wrangler deploy`），点击 **Deploy**。
-4. 部署后到 Worker → **Settings → Variables and Secrets** 添加 `BOT_TOKEN`、`WEBHOOK_SECRET` 两个 **Secret**，点 **Deploy**。
-
-之后每次 `git push` 到 `main` 会自动重新部署；变量改动也可以直接改 `wrangler.toml` 里的 `[vars]` 后提交，但 Secret 始终只在面板或 `wrangler secret` 里维护，不要写进仓库。
+> **后续怎么更新**：这条路线不和仓库关联，仓库更新后需要重新粘贴 `worker.js` 并 **Deploy**；每次改动绑定、变量或 Secret 也都要再点一次 **Deploy** 才会生效。想省掉这些步骤就改用 3.1。
 
 ### 4. 绑定 Webhook
 
@@ -260,7 +287,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 
 ## 配置项
 
-所有变量都可以写在 `wrangler.toml` 的 `[vars]` 中；敏感变量（`BOT_TOKEN`、`WEBHOOK_SECRET`）用 `wrangler secret put` 管理。用 Dashboard 手工部署（3.2）时不读取 `wrangler.toml`，变量直接在 **Settings → Variables and Secrets** 里添加，未添加的项使用下表默认值。
+所有变量都可以写在 `wrangler.toml` 的 `[vars]` 中（3.1 Git 集成与 3.2 CLI 都会读取它）；敏感变量（`BOT_TOKEN`、`WEBHOOK_SECRET`）用 `wrangler secret put` 或面板里的 Secret 管理。用 Dashboard 手工粘贴部署（3.3）时不读取 `wrangler.toml`，变量直接在 **Settings → Variables and Secrets** 里添加，未添加的项使用下表默认值。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|

@@ -128,9 +128,48 @@ Requirements: a Cloudflare account, [`Node.js 18+`](https://nodejs.org/), and a 
 
 ### 3. Deploy the Worker
 
-Pick either route — **Wrangler CLI** (easier to update later) or the **Cloudflare dashboard** (no local tooling at all). Both produce the same Worker.
+Three routes, all producing the same Worker:
 
-#### 3.1 With the Wrangler CLI (recommended)
+| Route | Local tooling | Updates | Best for |
+|---|---|---|---|
+| **3.1 Dashboard + GitHub repo** | none | automatic on `git push`, or edit on GitHub | recommended, no copy-paste |
+| 3.2 Wrangler CLI | Node 18+ | `wrangler deploy` locally | CLI users, local testing |
+| 3.3 Dashboard, paste code | none | re-paste manually each time | those who prefer not to link the repo |
+
+#### 3.1 Connect the GitHub repo in the dashboard (recommended, auto-deploy)
+
+Cloudflare pulls `worker.js` and `wrangler.toml` straight from the repository, so **no code needs to be copied**, and every later commit redeploys automatically.
+
+1. **Create a KV namespace**  
+   **Storage & Databases → KV** (labelled *Workers KV* in some layouts) → **Create instance**, any name such as `tg-feedback-bot-state`. Copy its **Namespace ID** (a 32-character hex string, not the name).
+2. **Fill in `wrangler.toml` on GitHub**  
+   Open `wrangler.toml` in the repo → edit → commit (or change it locally and push):
+
+   ```toml
+   [[kv_namespaces]]
+   binding = "STATE"
+   id = "paste the Namespace ID from step 1"
+
+   [vars]
+   ADMIN_CHAT_ID = "123456789"   # Mode A: your uid; Mode B: the -100… group id
+   ```
+
+   Adjust other `[vars]` as needed; anything omitted uses the code defaults. **Never put `BOT_TOKEN` or `WEBHOOK_SECRET` in this file.**  
+   (Neither the KV namespace id nor `ADMIN_CHAT_ID` is a credential, so committing them is safe. If you would rather not publish your uid, delete the `ADMIN_CHAT_ID` line from `[vars]` and add it in the dashboard as a Secret/Text instead — the same name cannot exist in both places.)
+3. **Import the repository**  
+   Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → authorize GitHub and pick a repository **you own** (when self-hosting from someone else's copy, fork it first, since step 2 requires committing your own config).  
+   - **Root directory**: leave empty (the repo root is the project root); set it if you keep the project in a subdirectory.
+   - **Build command**: leave empty (no build step). **Deploy command**: keep the default `npx wrangler deploy`; non-production branches keep `npx wrangler versions upload`.
+   - The Worker name comes from `name = "tg-feedback-bot"` in `wrangler.toml`. If a Worker with that name already exists in the account (e.g. from an earlier manual deploy), rename or delete it first, otherwise the import conflicts.
+4. **Add the two secrets**  
+   After the first build, open the Worker → **Settings → Variables and Secrets** → add `BOT_TOKEN` and `WEBHOOK_SECRET`, both of type **Secret**. Save, then click **Deploy** (or just push a commit) to apply them.
+5. **Register the webhook**: see step 4 below.
+
+Every later `git push` to `main` deploys automatically; changing filter rules, wordlists or `[vars]` only needs a commit. Pushes to other branches go through the non-production flow and never touch production.
+
+> **Why plain variables belong in `wrangler.toml`**: `wrangler deploy` overwrites **plain-text variables** in the dashboard with the `[vars]` from the config file, but never touches **Secrets**. Keep plain config (`ADMIN_CHAT_ID`, `BLOCK_FORWARD`, …) in `wrangler.toml`, and keep `BOT_TOKEN` / `WEBHOOK_SECRET` as dashboard Secrets only — they will not fight each other.
+
+#### 3.2 With the Wrangler CLI
 
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
@@ -150,9 +189,9 @@ wrangler secret put WEBHOOK_SECRET     # e.g. openssl rand -hex 24
 wrangler deploy
 ```
 
-#### 3.2 With the Cloudflare dashboard (manual, no CLI)
+#### 3.3 With the dashboard, pasting the code (no CLI, no repo link)
 
-Everything happens in the browser. Note that a dashboard deployment **does not read `wrangler.toml`** in your repo: bindings, variables and secrets are configured in the dashboard instead, and any variable you skip falls back to the defaults in the code.
+Everything happens in the browser. Note that this deployment **does not read `wrangler.toml`** in your repo: bindings, variables and secrets are configured in the dashboard instead, and any variable you skip falls back to the defaults in the code.
 
 1. **Create a KV namespace**  
    **Storage & Databases → KV** (labelled *Workers KV* in some layouts) → **Create instance**, any name such as `tg-feedback-bot-state`. You will bind it as `STATE` in step 3.
@@ -173,19 +212,7 @@ Everything happens in the browser. Note that a dashboard deployment **does not r
    Add other variables (`BLOCK_FORWARD`, `LINK_POLICY`, `VERIFY`, …) as Text if you need them; skipped ones use the defaults. Click **Deploy** again when done.
 5. **Register the webhook**: follow step 4 below (it includes a browser-only option).
 
-> **Updating later**: a dashboard deployment is not linked to the repository, so after the repo changes you must re-paste `worker.js` and **Deploy**. Every binding, variable or secret change also requires clicking **Deploy** to take effect.  
-> Consider 3.3 to get automatic deployments from `git push`.
-
-#### 3.3 Connect the GitHub repo in the dashboard (auto-deploy, optional)
-
-The repo's `wrangler.toml` already contains the KV binding and default variables, so this route works out of the box:
-
-1. On GitHub, edit `wrangler.toml`: replace the `id` under `[[kv_namespaces]]` with your KV namespace id (visible in **Storage & Databases → KV**) and fill in `ADMIN_CHAT_ID`; commit.
-2. Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → connect GitHub and pick `crayonxiaoxin/tg-feedback-bot` (or your fork).
-3. Keep the build settings as suggested (no build step, deploy command `npx wrangler deploy`) and click **Deploy**.
-4. In the Worker: **Settings → Variables and Secrets**, add `BOT_TOKEN` and `WEBHOOK_SECRET` as **Secret**, then click **Deploy**.
-
-Every later `git push` to `main` redeploys automatically. Variables can also be edited in `[vars]` of `wrangler.toml`, but secrets always live in the dashboard or `wrangler secret` — never commit them.
+> **Updating later**: this route is not linked to the repository, so after the repo changes you must re-paste `worker.js` and **Deploy**. Every binding, variable or secret change also requires clicking **Deploy** to take effect. Switch to 3.1 to avoid that.
 
 ### 4. Register the webhook
 
@@ -228,7 +255,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook?drop_pending_upd
 
 ## Configuration
 
-Variables live in `wrangler.toml` under `[vars]`; secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`) should be set with `wrangler secret put`. A manual dashboard deployment (3.2) does not read `wrangler.toml`: add variables under **Settings → Variables and Secrets** instead; anything you omit falls back to the defaults below.
+Variables live in `wrangler.toml` under `[vars]` (read by both 3.1 and 3.2); secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`) go in `wrangler secret` or dashboard Secrets. A manual dashboard paste deployment (3.3) does not read `wrangler.toml`: add variables under **Settings → Variables and Secrets** instead; anything you omit falls back to the defaults below.
 
 | Variable | Default | Description |
 |---|---|---|
