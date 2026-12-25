@@ -149,6 +149,10 @@ flowchart TD
 
 ### 3. 部署 Worker
 
+两种方式任选其一：**Wrangler CLI**（方便后续更新）或 **Cloudflare Dashboard 手工部署**（不装任何本地工具）。功能完全一样。
+
+#### 3.1 用 Wrangler CLI（推荐）
+
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
 cd tg-feedback-bot
@@ -167,15 +171,42 @@ wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
 wrangler deploy
 ```
 
-<details>
-<summary>不使用 CLI，在 Cloudflare Dashboard 中部署</summary>
+#### 3.2 用 Cloudflare Dashboard 手工部署（无需命令行）
 
-1. *Workers & Pages* → *Create Worker*，把 `worker.js` 的内容粘贴进去并保存部署。
-2. *Settings* → *Bindings* 添加 KV namespace，变量名填 `STATE`。
-3. *Settings* → *Variables and Secrets* 添加 `BOT_TOKEN`、`WEBHOOK_SECRET`（加密类型）和 `ADMIN_CHAT_ID`。
-4. 按下面的步骤绑定 Webhook。
+全程在浏览器里完成。注意 Dashboard 部署**不会读取仓库里的 `wrangler.toml`**：KV 绑定、变量和 Secret 都在面板里单独配置；除必填项外的变量不配就使用代码默认值。
 
-</details>
+1. **创建 KV 命名空间**  
+   左侧 **Storage & Databases → KV**（部分界面写作 *Workers KV*）→ **Create instance**，名称随意，例如 `tg-feedback-bot-state`。稍后在第 3 步绑定为 `STATE`。
+2. **创建 Worker 并粘贴代码**  
+   **Workers & Pages** → **Create application** → **Start with Hello World!** → *Get started* → 起名（例如 `tg-feedback-bot`）→ **Deploy**。  
+   部署完成后点 **Edit code** 打开在线编辑器（部分界面会自动进入编辑器），**全选删除模板代码**，粘贴 `worker.js` 的完整内容（从 GitHub 的 **Raw** 按钮复制，别复制成 Markdown 页面），再点 **Deploy**。
+3. **绑定 KV**  
+   进入该 Worker → **Settings → Bindings → Add → KV namespace**。**Variable name** 必须填 `STATE`（区分大小写），**KV namespace** 选第 1 步创建的那个。保存后点 **Deploy** 让改动生效。
+4. **添加变量与 Secret**  
+   **Settings → Variables and Secrets → Add**，逐项添加：
+
+   | 名称 | 类型 | 值 |
+   |---|---|---|
+   | `ADMIN_CHAT_ID` | Text | 第 2 步拿到的值（你自己的 uid，或私有群 `-100…` id） |
+   | `BOT_TOKEN` | Secret | BotFather 给的 token |
+   | `WEBHOOK_SECRET` | Secret | 自己生成一段随机串（密码管理器生成即可，后面绑定 Webhook 要填同一个值） |
+
+   其余变量（`BLOCK_FORWARD`、`LINK_POLICY`、`VERIFY` 等）按需添加为 Text，不添加即用默认值。全部改完后同样点 **Deploy**。
+5. **绑定 Webhook**：按下面第 4 步操作（没有命令行时可用其中的浏览器方式）。
+
+> **后续怎么更新**：Dashboard 部署的代码和仓库没有关联，仓库更新后需要重新粘贴 `worker.js` 并 **Deploy**；每次改动绑定、变量或 Secret 也都要再点一次 **Deploy** 才会生效。  
+> 可以改用下面 3.3 的 Git 集成，之后 `git push` 自动部署。
+
+#### 3.3 用 Dashboard 连接 GitHub 仓库（自动部署，可选）
+
+仓库里的 `wrangler.toml` 已经写好 KV 绑定和默认变量，适合走这条路：
+
+1. 在 GitHub 网页上编辑 `wrangler.toml`：把 `[[kv_namespaces]]` 的 `id` 换成你的 KV namespace id（在 **Storage & Databases → KV** 里能看到），把 `ADMIN_CHAT_ID` 填上；提交。随后在 **Storage & Databases → KV → 你的 namespace** 里确认该 id 可用。
+2. Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → 连接 GitHub 并选择 `crayonxiaoxin/tg-feedback-bot`（或你的 fork）。
+3. 构建设置保持默认（无需构建步骤，部署命令为 `npx wrangler deploy`），点击 **Deploy**。
+4. 部署后到 Worker → **Settings → Variables and Secrets** 添加 `BOT_TOKEN`、`WEBHOOK_SECRET` 两个 **Secret**，点 **Deploy**。
+
+之后每次 `git push` 到 `main` 会自动重新部署；变量改动也可以直接改 `wrangler.toml` 里的 `[vars]` 后提交，但 Secret 始终只在面板或 `wrangler secret` 里维护，不要写进仓库。
 
 ### 4. 绑定 Webhook
 
@@ -189,6 +220,19 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
   --data-urlencode 'allowed_updates=["message","callback_query"]'
 ```
+
+<details>
+<summary>没有命令行：用浏览器地址栏也能绑定 Webhook</summary>
+
+在**无痕窗口**打开下面这个地址（`<...>` 替换成实际值；token 会出现在浏览器历史里，所以建议无痕）：
+
+```text
+https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&secret_token=<WEBHOOK_SECRET>&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D
+```
+
+`allowed_updates` 可以省略（默认接收除成员变动外的所有更新，多余类型会被代码忽略）；`secret_token` 必须与 `WEBHOOK_SECRET` 完全一致。返回 `"ok":true` 即成功。Windows 10/11 与 macOS 自带 `curl`，能开终端的话优先用上面的 `curl` 命令。
+
+</details>
 
 返回 `"ok":true` 即成功。确认状态：
 
@@ -216,7 +260,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 
 ## 配置项
 
-所有变量都可以写在 `wrangler.toml` 的 `[vars]` 中；敏感变量（`BOT_TOKEN`、`WEBHOOK_SECRET`）用 `wrangler secret put` 管理。
+所有变量都可以写在 `wrangler.toml` 的 `[vars]` 中；敏感变量（`BOT_TOKEN`、`WEBHOOK_SECRET`）用 `wrangler secret put` 管理。用 Dashboard 手工部署（3.2）时不读取 `wrangler.toml`，变量直接在 **Settings → Variables and Secrets** 里添加，未添加的项使用下表默认值。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -382,7 +426,13 @@ npm test
 <details>
 <summary><b>给机器人发消息完全没反应（用户侧）</b></summary>
 
-先看 Worker 日志：`wrangler tail`。若日志里连请求都没有，说明 Webhook 未生效或 `WEBHOOK_SECRET` 与 `setWebhook` 的 `secret_token` 不一致（此时 Worker 返回 403）。用 `getWebhookInfo` 确认 `url` 正确且 `last_error_message` 为空。
+先看 Worker 日志：命令行用 `wrangler tail`，Dashboard 则在该 Worker 的 **Logs → Begin log stream**。若日志里连请求都没有，说明 Webhook 未生效或 `WEBHOOK_SECRET` 与 `setWebhook` 的 `secret_token` 不一致（此时 Worker 返回 403）。用 `getWebhookInfo` 确认 `url` 正确且 `last_error_message` 为空。
+</details>
+
+<details>
+<summary><b>Dashboard 部署：改了变量 / 重新粘贴了代码，但行为没变化</b></summary>
+
+Dashboard 里的改动（在线编辑器里的代码、**Settings** 里的 KV 绑定与变量/Secret）都需要点击 **Deploy** 才会生成新版本；只保存不点 Deploy 是不生效的。另外确认粘进去的是完整的 `worker.js`（不是 GitHub 的 HTML 页面），且 KV 绑定的 **Variable name** 是 `STATE`。
 </details>
 
 <details>

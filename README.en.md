@@ -128,6 +128,10 @@ Requirements: a Cloudflare account, [`Node.js 18+`](https://nodejs.org/), and a 
 
 ### 3. Deploy the Worker
 
+Pick either route — **Wrangler CLI** (easier to update later) or the **Cloudflare dashboard** (no local tooling at all). Both produce the same Worker.
+
+#### 3.1 With the Wrangler CLI (recommended)
+
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
 cd tg-feedback-bot
@@ -146,15 +150,42 @@ wrangler secret put WEBHOOK_SECRET     # e.g. openssl rand -hex 24
 wrangler deploy
 ```
 
-<details>
-<summary>Deploy without the CLI (Cloudflare dashboard)</summary>
+#### 3.2 With the Cloudflare dashboard (manual, no CLI)
 
-1. *Workers & Pages* → *Create Worker*, paste `worker.js`, deploy.
-2. *Settings* → *Bindings*: add a KV namespace binding named `STATE`.
-3. *Settings* → *Variables and Secrets*: add `BOT_TOKEN`, `WEBHOOK_SECRET` (secret) and `ADMIN_CHAT_ID`.
-4. Register the webhook as below.
+Everything happens in the browser. Note that a dashboard deployment **does not read `wrangler.toml`** in your repo: bindings, variables and secrets are configured in the dashboard instead, and any variable you skip falls back to the defaults in the code.
 
-</details>
+1. **Create a KV namespace**  
+   **Storage & Databases → KV** (labelled *Workers KV* in some layouts) → **Create instance**, any name such as `tg-feedback-bot-state`. You will bind it as `STATE` in step 3.
+2. **Create the Worker and paste the code**  
+   **Workers & Pages** → **Create application** → **Start with Hello World!** → *Get started* → choose a name (e.g. `tg-feedback-bot`) → **Deploy**.  
+   Then open **Edit code** (some layouts drop you into the online editor automatically), select all and delete the template, paste the full contents of `worker.js` (copy it via GitHub's **Raw** button, not the rendered page), and click **Deploy**.
+3. **Bind the KV namespace**  
+   In the Worker: **Settings → Bindings → Add → KV namespace**. **Variable name** must be exactly `STATE`, and pick the namespace from step 1. Save, then click **Deploy** to apply.
+4. **Add variables and secrets**  
+   **Settings → Variables and Secrets → Add**:
+
+   | Name | Type | Value |
+   |---|---|---|
+   | `ADMIN_CHAT_ID` | Text | value from step 2 (your uid, or a private group `-100…` id) |
+   | `BOT_TOKEN` | Secret | token from BotFather |
+   | `WEBHOOK_SECRET` | Secret | a random string you generate (any password manager) — reuse the same value when registering the webhook |
+
+   Add other variables (`BLOCK_FORWARD`, `LINK_POLICY`, `VERIFY`, …) as Text if you need them; skipped ones use the defaults. Click **Deploy** again when done.
+5. **Register the webhook**: follow step 4 below (it includes a browser-only option).
+
+> **Updating later**: a dashboard deployment is not linked to the repository, so after the repo changes you must re-paste `worker.js` and **Deploy**. Every binding, variable or secret change also requires clicking **Deploy** to take effect.  
+> Consider 3.3 to get automatic deployments from `git push`.
+
+#### 3.3 Connect the GitHub repo in the dashboard (auto-deploy, optional)
+
+The repo's `wrangler.toml` already contains the KV binding and default variables, so this route works out of the box:
+
+1. On GitHub, edit `wrangler.toml`: replace the `id` under `[[kv_namespaces]]` with your KV namespace id (visible in **Storage & Databases → KV**) and fill in `ADMIN_CHAT_ID`; commit.
+2. Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → connect GitHub and pick `crayonxiaoxin/tg-feedback-bot` (or your fork).
+3. Keep the build settings as suggested (no build step, deploy command `npx wrangler deploy`) and click **Deploy**.
+4. In the Worker: **Settings → Variables and Secrets**, add `BOT_TOKEN` and `WEBHOOK_SECRET` as **Secret**, then click **Deploy**.
+
+Every later `git push` to `main` redeploys automatically. Variables can also be edited in `[vars]` of `wrangler.toml`, but secrets always live in the dashboard or `wrangler secret` — never commit them.
 
 ### 4. Register the webhook
 
@@ -168,6 +199,19 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
   --data-urlencode 'allowed_updates=["message","callback_query"]'
 ```
+
+<details>
+<summary>No terminal? Register the webhook from the browser address bar</summary>
+
+Open this URL in a **private/incognito window** (the token shows up in browser history otherwise), replacing the placeholders:
+
+```text
+https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&secret_token=<WEBHOOK_SECRET>&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D
+```
+
+`allowed_updates` may be omitted (the default receives everything except membership updates; extra types are ignored by the code). `secret_token` must match `WEBHOOK_SECRET` exactly. A response of `"ok":true` means success. Windows 10/11 and macOS ship with `curl`, so prefer the command above when a terminal is available.
+
+</details>
 
 Expect `"ok":true`. Check with `getWebhookInfo`. Then verify according to your mode:
 
@@ -184,7 +228,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook?drop_pending_upd
 
 ## Configuration
 
-Variables live in `wrangler.toml` under `[vars]`; secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`) should be set with `wrangler secret put`.
+Variables live in `wrangler.toml` under `[vars]`; secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`) should be set with `wrangler secret put`. A manual dashboard deployment (3.2) does not read `wrangler.toml`: add variables under **Settings → Variables and Secrets** instead; anything you omit falls back to the defaults below.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -328,7 +372,13 @@ A private chat maps to one account. For shared handling switch to Mode B: create
 <details>
 <summary><b>The bot never responds (user side)</b></summary>
 
-Check the Worker logs with `wrangler tail`. If no request arrives at all, the webhook is not registered or `WEBHOOK_SECRET` does not match the `secret_token` given to `setWebhook` (the Worker answers 403). Verify with `getWebhookInfo` that `url` is right and `last_error_message` is empty.
+Check the Worker logs with `wrangler tail`, or **Logs → Begin log stream** in the dashboard. If no request arrives at all, the webhook is not registered or `WEBHOOK_SECRET` does not match the `secret_token` given to `setWebhook` (the Worker answers 403). Verify with `getWebhookInfo` that `url` is right and `last_error_message` is empty.
+</details>
+
+<details>
+<summary><b>Dashboard deploy: changed a variable or re-pasted the code, but nothing changed</b></summary>
+
+Changes made in the dashboard (code in the online editor, KV bindings, variables and secrets under **Settings**) only take effect after you click **Deploy** — saving alone does nothing. Also make sure you pasted the complete `worker.js` (not the GitHub HTML page) and that the KV binding's **Variable name** is exactly `STATE`.
 </details>
 
 <details>
