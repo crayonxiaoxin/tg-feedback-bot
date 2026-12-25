@@ -4,7 +4,7 @@
 
 **A self-hosted, serverless Telegram two-way chat bot on Cloudflare Workers — a Livegram alternative that blocks forwarded ads by default.**
 
-Users DM the bot → messages are relayed to your admin group → you reply → the user gets your reply. Your account is never exposed. One file, zero dependencies.
+Users DM the bot → messages are relayed to your private chat with the bot (default) or to a private admin group → you reply → the user gets your reply. Your account is never exposed. One file, zero dependencies.
 
 English · [简体中文](README.md)
 
@@ -24,6 +24,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 
 - **Forwarded messages blocked first**: `forward_origin` (including hidden senders and legacy `forward_from*` fields) is dropped at the gate.
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
+- **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
 - **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus a 17-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
@@ -33,9 +34,11 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 | Area | What it does |
 |---|---|
 | Receiving | Text, photos, video, documents, voice, stickers and other private-chat media |
-| Relaying | `copyMessage` into your admin group, hiding both sides; forum groups get one topic per user automatically |
+| Admin side | Default: your **private chat with the bot** (`ADMIN_CHAT_ID` = your own uid). Optional: a **private group** (`-100…`) for teams or per-user topics |
+| Relaying | `copyMessage` hides the user's account; your reply is copied back to the user, so neither side sees the other |
+| Per-user topics | Group mode only: with Topics enabled, each user gets a dedicated topic with two-way mapping; replies need no "reply to" gesture |
 | Dispositions | `pass` (relay), `review` (card with `✅ Allow` / `🚫 Ban` buttons), `drop` (silent), each counted by reason |
-| Replying | Reply to a relayed message, or speak inside a user's topic; the reply is copied back to the user |
+| Replying | Private chat / plain group: **reply to the relayed message**. Topic mode: speak inside the user's topic |
 | Inbound filtering | Forwards, `via_bot`, blocked media kinds, links/mentions/phones, normalized keywords (plus `re:` regex), rate limit, captcha, duplicate text |
 | First-time captcha | Locally generated 4-choice arithmetic question; clicks under 800ms are rejected; 3 wrong answers lock for 1 hour; verification valid 30 days |
 | Keyword sources | `KEYWORDS_LOCAL` env var, dynamic `/addkw` list, remote `BLOCKLIST_URL` (lazy refresh every 15 min, KV cache 7 days) |
@@ -59,7 +62,7 @@ flowchart TD
     INSPECT -- "review" --> REV["Review card<br/>Allow / Ban"]
     INSPECT -- "pass" --> DUP{"Duplicate text?<br/>3+ distinct users"}
     DUP -- "yes" --> REV
-    DUP -- "no" --> PASS["copyMessage to admin group<br/>forum mode: one topic per user"]
+    DUP -- "no" --> PASS["copyMessage to admin side<br/>private chat / private group / group topic"]
     PASS --> REPLY["Admin replies"]
     REPLY --> BACK["copyMessage back to user"]
 ```
@@ -85,16 +88,45 @@ flowchart TD
 
 Requirements: a Cloudflare account, [`Node.js 18+`](https://nodejs.org/), and a Telegram bot.
 
-### 1. Prepare Telegram
+`ADMIN_CHAT_ID` decides where your admin side lives. Both modes run the same Worker and differ only in configuration and day-to-day usage — pick one:
 
-1. `@BotFather` → `/newbot` → get the **BOT_TOKEN**.
-2. **Disable Group Privacy**: `/mybots` → your bot → *Bot Settings* → *Group Privacy* → *Turn off*. Otherwise the bot will not receive plain messages typed in the group and can only be used via replies.
-3. Create a **private group** as the admin inbox. Enabling **Topics** in the group settings and promoting the bot with *Manage Topics* is recommended: each user then gets a dedicated topic.
-4. Get the group chat id (starts with `-100`): add `@RawDataBot` / `@getidsbot`, or send `/id` in the group after deployment.
+| | Mode A · Private chat (default, recommended) | Mode B · Private group |
+|---|---|---|
+| Best for | Managing everything yourself | Rotating admins, per-user partitioning |
+| Setup | Just your numeric uid | Create group, add bot, disable Group Privacy |
+| Replying | **Reply** to the relayed message in the chat | Reply to the relayed message, or type inside the user's topic |
+| Organization | All users share one conversation; each message carries an identity label | Each user can own a topic, no mixing |
+| Extra config | None | Group id (`-100…`), Topics, bot admin rights |
 
-> A private chat with yourself can also be the admin side (`ADMIN_CHAT_ID` = your uid), but then that chat can no longer act as a user side.
+### 1. Create the bot
 
-### 2. Deploy the Worker
+`@BotFather` → `/newbot` and keep the **BOT_TOKEN**.
+
+- Mode A is done here — **Group Privacy stays untouched** (privacy mode only affects groups).
+- Mode B continues with the group steps below, which include turning it off.
+
+### 2. Get ADMIN_CHAT_ID
+
+#### Mode A · Private chat as the admin side (default)
+
+1. Get your numeric Telegram uid: send anything to `@userinfobot`; the `Id` it returns (e.g. `123456789`) is your uid.
+2. Put that number into `ADMIN_CHAT_ID` (plain digits, no `-100` prefix).
+3. After deploying and registering the webhook, **message the bot from your own account** (or send `/id` to verify the `chat_id` matches). Every user message now arrives in **your private chat with the bot**.
+4. To answer, **long-press / right-click the relayed message → Reply** and type your reply. The user receives it.
+
+> **Notes**
+> - This chat becomes the admin side only: plain messages you type are not treated as replies. You **must use Reply**; otherwise the bot ignores them (silently).
+> - The chat can no longer act as a user side — test with another account or a friend.
+> - No topics involved; keep `TOPICS` at its default `auto` (a private chat is detected as non-forum).
+
+#### Mode B · Private group as the admin side (optional)
+
+1. **Disable Group Privacy**: `@BotFather` → `/mybots` → your bot → *Bot Settings* → *Group Privacy* → *Turn off*. Otherwise the bot never sees plain messages typed in the group and can only react to replies.
+2. Create a **private group** and add the bot. Add teammates if several people share the inbox, and restrict who may run commands via `ADMIN_IDS`.
+3. Recommended: enable **Topics** in the group settings and promote the bot with *Manage Topics* — each user then gets a dedicated topic. Without Topics it still works, exactly like Mode A: reply to pick the recipient.
+4. Get the group id (`-100…`): after deployment send `/id` (or `/id@yourbot`) in the group, or add `@RawDataBot` / `@getidsbot`. Put it in `ADMIN_CHAT_ID`.
+
+### 3. Deploy the Worker
 
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
@@ -106,7 +138,7 @@ wrangler login
 # create KV, then paste the returned id into wrangler.toml [[kv_namespaces]]
 wrangler kv namespace create STATE
 
-# set ADMIN_CHAT_ID in wrangler.toml
+# set ADMIN_CHAT_ID in wrangler.toml to the value from step 2 (your uid or the group id)
 
 wrangler secret put BOT_TOKEN
 wrangler secret put WEBHOOK_SECRET     # e.g. openssl rand -hex 24
@@ -114,7 +146,17 @@ wrangler secret put WEBHOOK_SECRET     # e.g. openssl rand -hex 24
 wrangler deploy
 ```
 
-### 3. Register the webhook
+<details>
+<summary>Deploy without the CLI (Cloudflare dashboard)</summary>
+
+1. *Workers & Pages* → *Create Worker*, paste `worker.js`, deploy.
+2. *Settings* → *Bindings*: add a KV namespace binding named `STATE`.
+3. *Settings* → *Variables and Secrets*: add `BOT_TOKEN`, `WEBHOOK_SECRET` (secret) and `ADMIN_CHAT_ID`.
+4. Register the webhook as below.
+
+</details>
+
+### 4. Register the webhook
 
 ```bash
 export BOT_TOKEN="123456:ABC..."
@@ -127,19 +169,12 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   --data-urlencode 'allowed_updates=["message","callback_query"]'
 ```
 
-Expect `"ok":true`. Check with `getWebhookInfo`, then send `/start` to the bot: you should receive the welcome text and an arithmetic question. Solve it and send your message again.
+Expect `"ok":true`. Check with `getWebhookInfo`. Then verify according to your mode:
 
-<details>
-<summary>Deploy without the CLI (Cloudflare dashboard)</summary>
+- Mode A: from another Telegram account, send `/start`, solve the captcha, send a message. It should appear in your private chat with the bot; reply to it and the user should receive your answer.
+- Mode B: in the admin group, reply to the relayed message or type in the user's topic; the user should receive your answer.
 
-1. *Workers & Pages* → *Create Worker*, paste `worker.js`, deploy.
-2. *Settings* → *Bindings*: add a KV namespace binding named `STATE`.
-3. *Settings* → *Variables and Secrets*: add `BOT_TOKEN` and `WEBHOOK_SECRET` (secret) plus `ADMIN_CHAT_ID`.
-4. Register the webhook as in step 3.
-
-</details>
-
-### 4. Migrating from Livegram
+### 5. Migrating from Livegram
 
 A bot token can only have one consumer. Unbind the bot in `@LivegramBot`, or `/revoke` in `@BotFather` and update `BOT_TOKEN`. Then drop the old webhook and register the new one:
 
@@ -154,10 +189,10 @@ Variables live in `wrangler.toml` under `[vars]`; secrets (`BOT_TOKEN`, `WEBHOOK
 | Variable | Default | Description |
 |---|---|---|
 | `BOT_TOKEN` | — | **Required** (secret). Token from BotFather |
-| `ADMIN_CHAT_ID` | — | **Required**. Admin group or private chat id; only this chat is treated as the admin side |
+| `ADMIN_CHAT_ID` | — | **Required**. Mode A: your own numeric uid. Mode B: private group id (`-100…`). Only this chat is treated as the admin side |
 | `WEBHOOK_SECRET` | — | Recommended (secret). Verified against `X-Telegram-Bot-Api-Secret-Token`; skipped if unset |
-| `ADMIN_IDS` | empty | Comma-separated admin user ids; empty means every member of the admin group can operate |
-| `TOPICS` | `auto` | `auto` detects via `getChat.is_forum` and caches it; `on` / `off` force |
+| `ADMIN_IDS` | empty | Comma-separated admin user ids; meaningful in group mode only (the private chat is yours alone). Empty means every member of the admin group can operate |
+| `TOPICS` | `auto` | `auto` detects via `getChat.is_forum` and caches it (always non-forum for private chats); `on` / `off` force |
 | `BLOCK_FORWARD` | `drop` | Forwarded messages: `drop` / `review` / `off` |
 | `BLOCK_VIA_BOT` | `1` | `1` blocks messages sent via other bots, `0` allows |
 | `LINK_POLICY` | `review` | Links, `@mentions`, phone numbers: `review` / `drop` / `off` |
@@ -172,9 +207,46 @@ Variables live in `wrangler.toml` under `[vars]`; secrets (`BOT_TOKEN`, `WEBHOOK
 | `DUP_THRESHOLD` | `3` | Distinct users sending the same text before it goes to review; `0` disables |
 | `MEDIA_BLOCK` | empty | Blocked media kinds, comma separated: `photo,video,animation,document,audio,voice,video_note,sticker` |
 
+<details>
+<summary>Minimal config for Mode A (private chat)</summary>
+
+```toml
+[vars]
+ADMIN_CHAT_ID = "123456789"   # your own uid, from @userinfobot
+BLOCK_FORWARD = "drop"
+LINK_POLICY = "review"
+BLOCK_VIA_BOT = "1"
+VERIFY = "on"
+MEDIA_BLOCK = "sticker"
+```
+
+```bash
+wrangler secret put BOT_TOKEN
+wrangler secret put WEBHOOK_SECRET
+```
+
+</details>
+
+<details>
+<summary>Minimal config for Mode B (private group with topics)</summary>
+
+```toml
+[vars]
+ADMIN_CHAT_ID = "-1001234567890"
+ADMIN_IDS = "123456789"       # only you can operate; empty means anyone in the group
+TOPICS = "auto"
+BLOCK_FORWARD = "drop"
+LINK_POLICY = "review"
+BLOCK_VIA_BOT = "1"
+VERIFY = "on"
+MEDIA_BLOCK = "sticker"
+```
+
+</details>
+
 ## Admin commands
 
-Send them in the admin group, or as a reply to a relayed message, or inside a user's topic; the target user is resolved from the topic or the replied message, so `uid` is optional.
+Send them in the admin side (your private chat with the bot, or the admin group). You may also **reply to a relayed message**, or send inside **the user's topic** (Mode B only); the target user is resolved automatically and `uid` is optional.
 
 | Command | Description |
 |---|---|
@@ -182,7 +254,7 @@ Send them in the admin group, or as a reply to a relayed message, or inside a us
 | `/unban [uid]` | Remove the ban |
 | `/trust [uid]` | Permanently trust the user, skipping the captcha |
 | `/reset [uid]` | Clear trust and verification so the user solves the captcha again |
-| `/info [uid]` | Show nickname, ban state, verification state, bound topic id |
+| `/info [uid]` | Show nickname, ban state, verification state, bound topic id (`-` in private mode) |
 | `/stats` | Today's (UTC+8) pass / review / drop counts and top block reasons |
 | `/addkw <word>` | Append to the dynamic keyword list; `/addkw re:pattern` adds a regex |
 | `/delkw <word>` | Remove a dynamic keyword |
@@ -194,7 +266,7 @@ Users only get `/start`; any other `/command` from a user is silently ignored.
 
 ## Review workflow
 
-Messages that hit `review` do not enter the relay stream. Instead a card is sent to the admin group (or the user's topic in forum mode):
+Messages that hit `review` do not enter the relay stream. Instead a card is sent to the admin side — your private chat in Mode A, the admin group in Mode B (inside the user's topic when Topics are on):
 
 ```text
 ⚠️ Pending · reason: link
@@ -203,7 +275,7 @@ Messages that hit `review` do not enter the relay stream. Instead a card is sent
 —— original message copied below ——
 ```
 
-After a click the buttons are replaced with `✅ Allowed 1001` / `🚫 Banned 1001`, so duplicate clicks are impossible. `🚫 Ban` writes the ban flag and all later messages from that user are ignored. Callbacks are validated twice: they must come from the admin group, and the operator must be in `ADMIN_IDS` when that allowlist is set.
+After a click the buttons are replaced with `✅ Allowed 1001` / `🚫 Banned 1001`, so duplicate clicks are impossible. `🚫 Ban` writes the ban flag and all later messages from that user are ignored. "Allow" only marks the card as handled; the message copy sits right below it — reply to that copy if you want to answer. Callbacks are validated twice: they must come from `ADMIN_CHAT_ID`, and the operator must be in `ADMIN_IDS` when that allowlist is set.
 
 ## Data model and KV quota
 
@@ -211,9 +283,9 @@ All state lives in the KV namespace bound as `STATE`:
 
 | Key | Content | TTL |
 |---|---|---|
-| `forum` | Whether the admin group is a forum | 1 day |
-| `mp:{chat}:{msg}` | Non-forum mode: admin message id → user uid | 30 days |
-| `tp:{uid}` / `tu:{chat}:{thread}` | Forum mode: user ↔ topic mapping | 180 days |
+| `forum` | Whether the admin side is a forum group (always `0` in private mode) | 1 day |
+| `mp:{chat}:{msg}` | Non-topic mode (private chat or a group without Topics): admin message id → user uid | 30 days |
+| `tp:{uid}` / `tu:{chat}:{thread}` | Topic mode (Mode B with Topics): user ↔ topic mapping | 180 days |
 | `un:{uid}` | Nickname cache | 180 days |
 | `v:{uid}` | Verification expiry timestamp | `VERIFY_TTL_DAYS` |
 | `tr:{uid}` / `bn:{uid}` | Permanent trust / ban flag | forever |
@@ -224,7 +296,7 @@ All state lives in the KV namespace bound as `STATE`:
 | `dup:{hash}` | Duplicate-text tracker | 1 day |
 | `st:{YYYY-MM-DD}` | Daily stats | 8 days |
 
-**Quota note**: the Cloudflare KV free tier allows 1,000 writes per day. Each relayed message costs roughly 4–5 writes (rate window, stats, first nickname cache, and the non-forum message map). That comfortably covers roughly **200–250 messages per day**. Beyond that, upgrade to the Workers paid plan (KV writes $0.50 / million) or swap `STATE` for D1 / Upstash.
+**Quota note**: the Cloudflare KV free tier allows 1,000 writes per day. Each relayed message costs roughly 4–5 writes (rate window, stats, first nickname cache, and the non-topic message map; enabling Topics in Mode B saves one map write). That comfortably covers roughly **200–250 messages per day**. Beyond that, upgrade to the Workers paid plan (KV writes $0.50 / million) or swap `STATE` for D1 / Upstash.
 
 ## Local development and tests
 
@@ -242,19 +314,31 @@ Run the tests before changing rules, wordlists, or layer order, and keep `inspec
 ## FAQ
 
 <details>
-<summary><b>The bot never responds</b></summary>
+<summary><b>Mode A: typing in the private chat does nothing</b></summary>
+
+In private mode the bot cannot tell who a fresh message is meant for, so you **must use Telegram's Reply**: long-press / right-click the relayed user message → Reply → type. A brand new message is ignored without an error. Also verify `ADMIN_CHAT_ID` holds your numeric uid (not the bot's id, no `-100` prefix); send `/id` to the bot to check the reported `chat_id`.
+</details>
+
+<details>
+<summary><b>Mode A: two people should handle messages</b></summary>
+
+A private chat maps to one account. For shared handling switch to Mode B: create a private group, add members and the bot, and set `ADMIN_CHAT_ID` to the group id.
+</details>
+
+<details>
+<summary><b>The bot never responds (user side)</b></summary>
 
 Check the Worker logs with `wrangler tail`. If no request arrives at all, the webhook is not registered or `WEBHOOK_SECRET` does not match the `secret_token` given to `setWebhook` (the Worker answers 403). Verify with `getWebhookInfo` that `url` is right and `last_error_message` is empty.
 </details>
 
 <details>
-<summary><b>Typing in the admin group does nothing</b></summary>
+<summary><b>Mode B: typing in the admin group does nothing</b></summary>
 
 Two conditions must hold: (1) the bot has Group Privacy disabled (or is a group admin), and (2) the message must be a **reply to a relayed bot message** or sent **inside the user's topic**. That is how the bot knows who to answer; it will never leak random group chat to users.
 </details>
 
 <details>
-<summary><b>No per-user topics are created</b></summary>
+<summary><b>Mode B: no per-user topics are created</b></summary>
 
 Make sure the admin group is a supergroup with Topics enabled, the bot is an admin with *Manage Topics*, and `TOPICS` is not `off`. `TOPICS=auto` caches `getChat.is_forum` for a day; either wait for the cache to expire or temporarily set `TOPICS=on`.
 </details>
@@ -272,12 +356,18 @@ Make sure the admin group is a supergroup with Topics enabled, the bot is an adm
 Passing the captcha does not replay earlier messages; ask the user to send it again. Then check `/stats` for reason distribution and `/info <uid>` for the user's state (was `/reset` used, did a keyword or rate limit hit).
 </details>
 
+<details>
+<summary><b>Can one Worker host two bots or role-based admins?</b></summary>
+
+One Worker instance serves one bot and one admin side (one private chat or one group). Multi-bot hosting and role hierarchies are out of scope; deploy one Worker per bot.
+</details>
+
 ## Security notes
 
 - **Webhook validation**: with `WEBHOOK_SECRET` set, requests without the correct header get a 403. Keep it set.
-- **Admin boundary**: only `ADMIN_CHAT_ID` is treated as the admin side; when `ADMIN_IDS` is set, other group members' commands and callbacks are ignored or rejected.
+- **Admin boundary**: only `ADMIN_CHAT_ID` is treated as the admin side. In Mode A that is your own chat with the bot; in Mode B, `ADMIN_IDS` restricts which group members may run commands and click callbacks.
 - **Reply target checks**: commands resolve the user via topic mapping or message mapping; captcha callbacks verify `from.id` equals the target uid; review callbacks verify the origin chat and operator.
-- **No sensitive content at rest**: KV stores counters, mappings, a `cyrb53` digest for duplicate detection (never the raw text for tracking), and a nickname cache. Logs never include message bodies.
+- **No sensitive content at rest**: KV stores counters, mappings, a `cyrb53` digest for duplicate detection (never raw text for tracking), and a nickname cache. Logs never include message bodies.
 - **Credentials**: `BOT_TOKEN` and `WEBHOOK_SECRET` belong in `wrangler secret` (or a local, git-ignored `.dev.vars`). `.gitignore` already excludes `.dev.vars` and `.wrangler/`. Never commit them.
 
 ## Limitations and roadmap
@@ -285,13 +375,15 @@ Passing the captcha does not replay earlier messages; ask the user to send it ag
 - No OCR: text baked into images is out of scope.
 - **Copypasted** ad text has no `forward_origin`; link, keyword, duplicate and captcha layers are the fallback.
 - Keywords are rule-based; advertisers rotate wording. Review `/stats` weekly and extend wordlists.
-- No concurrency guard on a brand-new user's first messages (a rare race could create two topics; close the extra one manually).
+- Mode A mixes all users in one conversation; once volume grows, Mode B's per-user topics are easier to manage.
+- No concurrency guard on a brand-new user's first messages (a rare race could create two topics, Mode B only; close the extra one manually).
 - No multi-bot hosting, role-based admin permissions, or edit/delete mirroring.
 
 Roadmap:
 
 - [x] Seven inbound layers: forward / `via_bot` / links / keywords / rate limit / captcha / duplicates
 - [x] Review cards (allow / ban)
+- [x] Two admin topologies: private chat and private group
 - [x] Forum topic mode with two-way mapping
 - [x] Dynamic and remote wordlists
 - [x] Pure-function verdicts with automated tests

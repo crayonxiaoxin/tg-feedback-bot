@@ -4,7 +4,7 @@
 
 **运行在 Cloudflare Workers 上的 Telegram 双向私聊机器人，Livegram 的自托管替代品，默认拦截转发广告。**
 
-用户发消息 → 机器人转发到你的管理群 → 你回复 → 用户收到回信。全程不暴露你的账号，无服务器、零依赖、单一文件。
+用户发消息 → 机器人转发到你的私聊或管理群 → 你回复 → 用户收到回信。全程不暴露你的账号，无服务器、零依赖、单一文件。
 
 [English](README.en.md) · 简体中文
 
@@ -21,10 +21,11 @@
 
 ## 为什么是它
 
-官方 Livegram 能把私聊转给你，但对**转发广告、推广链接、群发文案**没有任何拦截能力，也没有开关注释或日志。`tg-feedback-bot` 把"过滤"放在转发之前，并且所有判定都是可读、可测的纯函数：
+官方 Livegram 能把私聊转给你，但对**转发广告、推广链接、群发文案**没有任何拦截能力，也没有开关或日志。`tg-feedback-bot` 把"过滤"放在转发之前，并且所有判定都是可读、可测的纯函数：
 
 - **转发即拦截**：优先识别 `forward_origin`（含隐藏来源、旧版 `forward_from*` 字段），从源头挡掉频道/用户转发。
 - **不止拦截转发**：`via_bot`、链接与 `@mention`、归一化关键词、频率限制、算术验证、重复文案共六层兜底。
+- **默认极简部署**：直接用你和机器人的私聊当管理端，不需要建群、不需要关 Group Privacy、不需要开 Topics。
 - **可解释**：每条消息的处置结果都带原因码，`/stats` 直接看当日拦截分布；日志只记原因不存正文。
 - **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 20 条规则用例 + 17 步端到端冒烟。
 - **自托管、无锁定**：单个 `worker.js`（约 880 行），只依赖 Cloudflare KV，MIT 许可。
@@ -50,9 +51,11 @@
 | 模块 | 能力 |
 |---|---|
 | 消息接收 | 用户私聊的文本、图片、视频、文件、语音、贴纸等全部媒体类型 |
-| 消息转发 | `copyMessage` 原样转发到管理群，隐藏用户端与管理员端的账号信息；论坛群自动为每个用户创建独立 topic |
+| 管理端 | 默认是**与机器人的私聊**（`ADMIN_CHAT_ID` = 你的 uid）；也可换成**私有群**（`-100` 开头），多人协作或开启话题分区 |
+| 消息转发 | `copyMessage` 原样转发，隐藏用户账号；管理员回复同样经 `copyMessage` 发回用户，双方都看不到对方是谁 |
+| 话题分区 | 仅私有群模式：开启 Topics 后自动为每个用户创建独立 topic，双向映射，回复无需使用"回复"功能 |
 | 三态处置 | `pass` 放行、`review` 待审（带 `✅ 放行` / `🚫 拉黑` 按钮）、`drop` 静默丢弃，逐条计数 |
-| 管理员回复 | 回复转发消息，或在用户话题内直接发言，`copyMessage` 回传给用户 |
+| 管理员回复 | 私聊/群的普通模式：**回复**那条转发消息；话题模式：直接在用户话题内发言 |
 | 入口风控 | 转发消息、`via_bot`、媒体类型开关、链接/提及/手机号、关键词（归一化 + 正则）、频率限制、算术验证、重复文案 |
 | 首次验证 | 本地生成四选一算术题，800ms 内点击判为脚本；答错 3 次锁定 1 小时；通过后 30 天免验证 |
 | 关键词 | `KEYWORDS_LOCAL` 环境变量、`/addkw` 动态词表、`BLOCKLIST_URL` 远程词表（15 分钟懒刷新、KV 缓存 7 天） |
@@ -77,7 +80,7 @@ flowchart TD
     INSPECT -- "review" --> REV["待审卡片<br/>✅ 放行 · 🚫 拉黑"]
     INSPECT -- "pass" --> DUP{"重复文案?<br/>≥3 个不同用户发送"}
     DUP -- "是" --> REV
-    DUP -- "否" --> PASS["copyMessage 到管理群<br/>话题模式: 每用户独立 topic"]
+    DUP -- "否" --> PASS["copyMessage 到管理端<br/>私聊 / 私有群 / 私有群话题"]
     PASS --> REPLY["管理员回复"]
     REPLY --> BACK["copyMessage 发回用户"]
 ```
@@ -105,17 +108,46 @@ flowchart TD
 
 前置条件：一个 Cloudflare 账号、[`Node.js 18+`](https://nodejs.org/)、一个 Telegram bot。
 
-### 1. 准备 Bot 与管理群
+`ADMIN_CHAT_ID` 决定你把"管理端"放在哪里。两种模式共用同一份 Worker 代码，只在配置和日常操作方式上不同，按需要二选一即可：
 
-1. 在 `@BotFather` 发送 `/newbot`，拿到 **BOT_TOKEN**。
-2. **关闭 Group Privacy**：`/mybots` → 选择你的 bot → *Bot Settings* → *Group Privacy* → *Turn off*。  
+| | 方式 A · 私聊（默认，推荐） | 方式 B · 私有群 |
+|---|---|---|
+| 适合 | 自己一个人管理 | 多人轮值、需要按用户分区 |
+| 准备成本 | 填自己的数字 uid 即可 | 建群、拉机器人、关 Group Privacy |
+| 日常回复 | 在私聊里**回复**那条转发消息 | 回复转发消息，或在用户话题内直接发言 |
+| 消息组织 | 所有用户混在一个对话里，靠每条消息的身份标注区分 | 可让每个用户独占一个话题，互不干扰 |
+| 额外配置 | 无 | 需群 ID（`-100` 开头）、Topics、机器人管理权限 |
+
+### 1. 创建 Bot
+
+在 `@BotFather` 发送 `/newbot` 按提示创建，保存返回的 **BOT_TOKEN**。
+
+- 方式 A（私聊）到这里就够了，**不需要改 Group Privacy**（隐私模式只影响群聊）。
+- 方式 B（私有群）继续做完下面第 2 步的方式 B，那一步会要求关闭它。
+
+### 2. 获取 ADMIN_CHAT_ID
+
+#### 方式 A · 私聊作为管理端（默认）
+
+1. 获取你自己的 Telegram 数字 uid：给 `@userinfobot` 发任意消息，返回的 `Id` 即 uid（例如 `123456789`）。
+2. 把这个数字填进 `ADMIN_CHAT_ID`（纯数字，没有 `-100` 前缀）。
+3. 部署并绑定 Webhook 后，**用你自己的账号直接给机器人发消息**（或发 `/id` 核对返回的 `chat_id` 是否与填的一致）。之后所有用户消息都会以机器人消息的形式出现在**你和机器人的这个私聊**里。
+4. 回复时，**长按 / 右键那条转发消息 → 回复**，输入内容发送，用户就会收到你的回复。
+
+> **注意**
+> - 这个私聊从此只当管理端：你直接发的新消息不会被当作回复；**必须使用"回复"**，否则机器人会忽略（不会报错）。
+> - 该私聊不能同时当普通用户端，测试请用另一个账号或让朋友发消息。
+> - 不需要话题，`TOPICS` 保持默认 `auto` 即可（私聊会被自动识别为非论坛）。
+
+#### 方式 B · 私有群作为管理端（可选）
+
+1. **关闭 Group Privacy**：`@BotFather` → `/mybots` → 选择你的 bot → *Bot Settings* → *Group Privacy* → *Turn off*。  
    否则管理员在群里直接输入内容时，机器人收不到这条消息，只能回复机器人转发的消息。
-3. 建一个**私有群**作为管理收件箱。推荐在群设置里开启 **Topics**，然后把机器人设为管理员并授予 *Manage Topics* 权限，效果是每个用户自动拥有独立话题。
-4. 获取群的 chat id（以 `-100` 开头）：把 `@RawDataBot` 或 `@getidsbot` 拉进群，或部署后直接在群里发 `/id`。
+2. 新建一个**私有群**，把机器人拉进群。需要多人轮值时把同事也拉进来，再用 `ADMIN_IDS` 限定哪些人能操作管理命令。
+3. 推荐打开群设置里的 **Topics**，并把机器人设为管理员、勾选 *Manage Topics*：每个用户会自动拥有独立话题。不开启也能用，此时和私聊模式一样，需要用"回复"指定对象。
+4. 获取群 ID（`-100` 开头）：部署后在群里发 `/id`（或 `/id@你的bot`），或者把 `@RawDataBot` / `@getidsbot` 拉进群查看。填进 `ADMIN_CHAT_ID`。
 
-> 也可以用自己的私聊当管理端（`ADMIN_CHAT_ID` 填自己的 uid），但该私聊就只作为管理员端使用，不能再当作用户端。
-
-### 2. 部署 Worker
+### 3. 部署 Worker
 
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
@@ -127,7 +159,7 @@ wrangler login
 # 创建 KV，把返回的 id 填进 wrangler.toml 的 [[kv_namespaces]] 段
 wrangler kv namespace create STATE
 
-# 把 wrangler.toml 中的 ADMIN_CHAT_ID 填为第 1 步拿到的群 id
+# 把 wrangler.toml 中的 ADMIN_CHAT_ID 填为第 2 步拿到的值（自己的 uid 或群 ID）
 
 wrangler secret put BOT_TOKEN
 wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
@@ -135,7 +167,17 @@ wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
 wrangler deploy
 ```
 
-### 3. 绑定 Webhook
+<details>
+<summary>不使用 CLI，在 Cloudflare Dashboard 中部署</summary>
+
+1. *Workers & Pages* → *Create Worker*，把 `worker.js` 的内容粘贴进去并保存部署。
+2. *Settings* → *Bindings* 添加 KV namespace，变量名填 `STATE`。
+3. *Settings* → *Variables and Secrets* 添加 `BOT_TOKEN`、`WEBHOOK_SECRET`（加密类型）和 `ADMIN_CHAT_ID`。
+4. 按下面的步骤绑定 Webhook。
+
+</details>
+
+### 4. 绑定 Webhook
 
 ```bash
 export BOT_TOKEN="123456:ABC..."
@@ -154,19 +196,12 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
 curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 ```
 
-然后给机器人发 `/start`：会先收到欢迎语和一道算术题，答对后重新发送消息即可进入转发流程。
+然后按你选的模式验证：
 
-<details>
-<summary>不使用 CLI，在 Cloudflare Dashboard 中部署</summary>
+- 方式 A：用另一个 Telegram 账号给机器人发 `/start`，答完算术题再发一句消息，你的私聊里应出现这条转发；回复它，对方应收到回信。
+- 方式 B：在管理群里给该用户的话题（或对转发消息的回复）发一句话，对方应收到回信。
 
-1. *Workers & Pages* → *Create Worker*，把 `worker.js` 的内容粘贴进去并保存部署。
-2. *Settings* → *Bindings* 添加 KV namespace，变量名填 `STATE`。
-3. *Settings* → *Variables and Secrets* 添加 `BOT_TOKEN`、`WEBHOOK_SECRET`（加密类型）和 `ADMIN_CHAT_ID`。
-4. 按第 3 步绑定 Webhook。
-
-</details>
-
-### 4. 从 Livegram 迁移
+### 5. 从 Livegram 迁移
 
 同一个 bot token 只能有一个消费者（webhook 或 `getUpdates`），迁移前先切断旧链路：
 
@@ -186,10 +221,10 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `BOT_TOKEN` | — | **必填**（secret）。BotFather 颁发的 token |
-| `ADMIN_CHAT_ID` | — | **必填**。管理员群或私聊的 chat id；只有这个 chat 内的消息会被当成管理员操作 |
+| `ADMIN_CHAT_ID` | — | **必填**。管理端 ID：方式 A 填你自己的数字 uid；方式 B 填私有群 id（`-100` 开头）。只有这个 chat 内的消息会被当成管理员操作 |
 | `WEBHOOK_SECRET` | — | 建议设置（secret）。校验请求头 `X-Telegram-Bot-Api-Secret-Token`；未设置时不校验 |
-| `ADMIN_IDS` | 空 | 逗号分隔的管理员 uid；留空表示管理群内所有成员都可操作，可防止群内其他人误操作 |
-| `TOPICS` | `auto` | `auto` 通过 `getChat.is_forum` 自动检测并发起缓存；`on` / `off` 强制开关 |
+| `ADMIN_IDS` | 空 | 逗号分隔的管理员 uid；仅群组模式有意义（私聊模式该 chat 只有你本人）。留空表示群内所有成员都可操作 |
+| `TOPICS` | `auto` | `auto` 通过 `getChat.is_forum` 自动检测（私聊恒为非论坛）；`on` / `off` 强制开关 |
 | `BLOCK_FORWARD` | `drop` | 转发消息处置：`drop` 丢弃 / `review` 转待审 / `off` 不处理 |
 | `BLOCK_VIA_BOT` | `1` | `1` 拦截经其它 bot 发送的消息，`0` 放行 |
 | `LINK_POLICY` | `review` | 链接、`@mention`、手机号的处置：`review` / `drop` / `off` |
@@ -205,16 +240,18 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `MEDIA_BLOCK` | 空 | 禁止的媒体类型，逗号分隔：`photo,video,animation,document,audio,voice,video_note,sticker` |
 
 <details>
-<summary>推荐的最小可用配置</summary>
+<summary>方式 A（私聊）的最小可用配置</summary>
 
 ```toml
 [vars]
-ADMIN_CHAT_ID = "-1001234567890"
+ADMIN_CHAT_ID = "123456789"   # 你自己的 uid，来自 @userinfobot
 BLOCK_FORWARD = "drop"
 LINK_POLICY = "review"
 BLOCK_VIA_BOT = "1"
 VERIFY = "on"
 MEDIA_BLOCK = "sticker"
+
+# 其余保持默认；私聊模式不需要 TOPICS / ADMIN_IDS / MEDIA_BLOCK 以外的项
 ```
 
 ```bash
@@ -224,9 +261,26 @@ wrangler secret put WEBHOOK_SECRET
 
 </details>
 
+<details>
+<summary>方式 B（私有群 + 话题）的最小可用配置</summary>
+
+```toml
+[vars]
+ADMIN_CHAT_ID = "-1001234567890"
+ADMIN_IDS = "123456789"       # 只有你能操作；留空则群内所有人可操作
+TOPICS = "auto"
+BLOCK_FORWARD = "drop"
+LINK_POLICY = "review"
+BLOCK_VIA_BOT = "1"
+VERIFY = "on"
+MEDIA_BLOCK = "sticker"
+```
+
+</details>
+
 ## 管理员命令
 
-在管理员群中发送；也可以**回复某条转发的消息**，或在**该用户的话题内**发送，此时会按对应关系找到用户，无需填写 uid。
+在管理端（与机器人的私聊，或管理群）中发送。也可以**回复某条转发的消息**，或在**该用户的话题内**发送（仅方式 B），此时会自动找到对应用户，无需填写 uid。
 
 | 命令 | 说明 |
 |---|---|
@@ -234,7 +288,7 @@ wrangler secret put WEBHOOK_SECRET
 | `/unban [uid]` | 解除封禁 |
 | `/trust [uid]` | 永久信任，跳过验证 |
 | `/reset [uid]` | 清除信任与验证状态，下次需重新答题 |
-| `/info [uid]` | 查看昵称、封禁状态、验证状态、绑定的话题 ID |
+| `/info [uid]` | 查看昵称、封禁状态、验证状态、绑定的话题 ID（私聊模式下话题为 `-`） |
 | `/stats` | 当日（UTC+8）放行 / 待审 / 拦截数量及拦截原因 Top |
 | `/addkw <词>` | 向动态词表追加关键词；`/addkw re:正则` 添加正则规则 |
 | `/delkw <词>` | 从动态词表删除关键词 |
@@ -246,7 +300,7 @@ wrangler secret put WEBHOOK_SECRET
 
 ## 待审工作流
 
-命中 `review` 的消息不会混入放行消息流，而是单独生成一张带按钮的卡片发到管理群（话题模式下发到对应用户的话题）：
+命中 `review` 的消息不会混入放行消息流，而是单独生成一张带按钮的卡片发到管理端：方式 A 发到你的私聊，方式 B 发到管理群（开启话题时发到该用户的话题里）。
 
 ```text
 ⚠️ 待审 · 原因: link
@@ -257,7 +311,8 @@ wrangler secret put WEBHOOK_SECRET
 
 - 点击按钮后按钮区被替换为 `✅ 已放行 1001` / `🚫 已拉黑 1001`，避免重复点击。
 - `🚫 拉黑` 会写入封禁标记，该用户之后的消息全部静默忽略。
-- 回调来源做了双重校验：必须来自管理员群，且操作者在 `ADMIN_IDS` 白名单内（白名单为空时视为群内所有管理员）。
+- 「放行」只是把卡片标记为已处理，原消息的副本就在卡片下方，需要回复时直接回复那份副本即可。
+- 回调来源做了双重校验：必须来自 `ADMIN_CHAT_ID`，且操作者在 `ADMIN_IDS` 白名单内（白名单为空时视为该 chat 内所有管理员）。
 
 ## 数据模型与 KV 配额
 
@@ -265,9 +320,9 @@ wrangler secret put WEBHOOK_SECRET
 
 | 键 | 内容 | TTL |
 |---|---|---|
-| `forum` | 管理群是否为论坛群 | 1 天 |
-| `mp:{chat}:{msg}` | 非话题模式：管理员消息 id → 用户 uid 映射 | 30 天 |
-| `tp:{uid}` / `tu:{chat}:{thread}` | 话题模式：用户 ↔ 话题双向映射 | 180 天 |
+| `forum` | 管理端是否为论坛群；私聊模式恒为 `0` | 1 天 |
+| `mp:{chat}:{msg}` | 非话题模式（私聊或未开 Topics 的群）：管理员消息 id → 用户 uid 映射 | 30 天 |
+| `tp:{uid}` / `tu:{chat}:{thread}` | 话题模式（仅方式 B 且开启 Topics）：用户 ↔ 话题双向映射 | 180 天 |
 | `un:{uid}` | 用户昵称缓存 | 180 天 |
 | `v:{uid}` | 验证过期时间戳 | 按 `VERIFY_TTL_DAYS` |
 | `tr:{uid}` / `bn:{uid}` | 永久信任 / 封禁标记 | 永久 |
@@ -278,7 +333,7 @@ wrangler secret put WEBHOOK_SECRET
 | `dup:{hash}` | 重复文案去重记录 | 1 天 |
 | `st:{YYYY-MM-DD}` | 当日统计 | 8 天 |
 
-**配额提示**：Cloudflare KV 免费额度为每天 **1,000 次写入**。每条放行消息大约产生 4–5 次写入（频率窗口、统计、首次昵称缓存、以及非话题模式的消息映射；话题模式会少一次映射写入），因此日均 **200–250 条消息以内**无需付费。超出后可升级 Workers 付费计划（KV 写入 $0.50 / 百万次），或将 `STATE` 替换为 D1 / Upstash 等存储。
+**配额提示**：Cloudflare KV 免费额度为每天 **1,000 次写入**。每条放行消息大约产生 4–5 次写入（频率窗口、统计、首次昵称缓存，以及非话题模式的消息映射；方式 B 开启话题后少一次映射写入），因此日均 **200–250 条消息以内**无需付费。超出后可升级 Workers 付费计划（KV 写入 $0.50 / 百万次），或将 `STATE` 替换为 D1 / Upstash 等存储。
 
 ## 本地开发与测试
 
@@ -311,13 +366,27 @@ npm test
 ## 常见问题
 
 <details>
-<summary><b>给机器人发消息完全没反应</b></summary>
+<summary><b>方式 A：在私聊里直接发消息，用户没收到</b></summary>
+
+私聊模式下机器人无法判断这句话是发给谁的，所以**必须用 Telegram 的"回复"**：长按 / 右键机器人转发过来的那条用户消息 → 回复 → 输入内容发送。直接发新消息不会转发，也不会报错。
+
+另外确认 `ADMIN_CHAT_ID` 填的是你的数字 uid（不是 bot 的 id，也不要加 `-100`）；可以给 bot 发 `/id` 核对返回的 `chat_id`。
+</details>
+
+<details>
+<summary><b>方式 A：想让两个人一起处理用户消息</b></summary>
+
+私聊只能对应一个账号。多人协作请换方式 B：建私有群、把成员和机器人都拉进去，`ADMIN_CHAT_ID` 改成群 ID。
+</details>
+
+<details>
+<summary><b>给机器人发消息完全没反应（用户侧）</b></summary>
 
 先看 Worker 日志：`wrangler tail`。若日志里连请求都没有，说明 Webhook 未生效或 `WEBHOOK_SECRET` 与 `setWebhook` 的 `secret_token` 不一致（此时 Worker 返回 403）。用 `getWebhookInfo` 确认 `url` 正确且 `last_error_message` 为空。
 </details>
 
 <details>
-<summary><b>管理员群里直接打字，用户收不到，机器人也没反应</b></summary>
+<summary><b>方式 B：管理员群里直接打字，用户收不到，机器人也没反应</b></summary>
 
 两个条件要同时满足：
 
@@ -326,7 +395,7 @@ npm test
 </details>
 
 <details>
-<summary><b>话题模式没有为每个用户创建 topic</b></summary>
+<summary><b>方式 B：话题模式没有为每个用户创建 topic</b></summary>
 
 确认管理群是超级群且在群设置中开启了 Topics；机器人需要管理员权限并勾选 *Manage Topics*；`TOPICS` 没有被设为 `off`。`TOPICS=auto` 会把 `getChat.is_forum` 结果缓存 1 天，改完群设置后可等待缓存过期，或临时设为 `on`。
 </details>
@@ -347,13 +416,13 @@ npm test
 <details>
 <summary><b>能同时接两个 bot 或做多管理员分级吗</b></summary>
 
-一个 Worker 实例对应一个 bot、一个管理群，不支持多 bot 托管与分级权限。多个 bot 需要各自部署一份。
+一个 Worker 实例对应一个 bot、一个管理端（一个私聊或一个群），不支持多 bot 托管与分级权限。多个 bot 需要各自部署一份。
 </details>
 
 ## 安全说明
 
 - **Webhook 校验**：设置 `WEBHOOK_SECRET` 后，所有不带正确 `X-Telegram-Bot-Api-Secret-Token` 的请求直接返回 403。建议始终设置。
-- **管理员边界**：仅 `ADMIN_CHAT_ID` 对应的 chat 视为管理员端；设置 `ADMIN_IDS` 后，其他群成员发送的命令与回调会被忽略或拒绝。
+- **管理员边界**：只有 `ADMIN_CHAT_ID` 对应的 chat 被视为管理员端。方式 A 下该 chat 就是你和 bot 的私聊，只有你本人；方式 B 下设置 `ADMIN_IDS` 可限定群内哪些成员能执行命令与点击回调。
 - **回复对象校验**：`/ban` `/info` 等命令通过话题映射或消息映射定位用户；验证回调校验 `from.id` 与目标用户一致，避免他人代答；待审回调校验来源 chat 与操作者。
 - **不存储敏感内容**：KV 只保存计数、映射、哈希（重复文案用 `cyrb53` 只存摘要）与昵称缓存，日志不写入消息正文。
 - **凭据管理**：`BOT_TOKEN` 与 `WEBHOOK_SECRET` 只放在 `wrangler secret`（或本地未提交的 `.dev.vars`），`.gitignore` 已排除 `.dev.vars` 与 `.wrangler/`。不要把 token 写进 `wrangler.toml` 或提交到仓库。
@@ -365,13 +434,15 @@ npm test
 - 不读取图片中的文字，图片里的小字广告无法识别（OCR 不在范围内）。
 - 用户**复制粘贴**的纯文本广告没有 `forward_origin`，只能依赖链接、关键词、重复文案与验证兜底。
 - 关键词是规则匹配，广告主换词、拆字、换 emoji 需要持续维护词表；建议结合 `/stats` 每周复盘一次。
-- 免费额度下没有并发去重保护：同一新用户的第一条消息并发时理论上可能创建两个 topic，概率极低，可手动关闭多余话题。
+- 方式 A（私聊）所有用户消息混在同一个对话里，用户多了之后更适合切到方式 B 的话题分区。
+- 免费额度下没有并发去重保护：同一新用户的第一条消息并发时理论上可能创建两个 topic（仅方式 B），概率极低，可手动关闭多余话题。
 - 不提供多 bot 托管、管理员权限分级、消息编辑/撤回同步。
 
 **路线图**
 
 - [x] 转发 / `via_bot` / 链接 / 关键词 / 频率 / 验证 / 重复文案七层风控
 - [x] 待审卡片（放行 / 拉黑）
+- [x] 私聊与私有群两种管理端
 - [x] 论坛话题模式与双向映射
 - [x] 动态词表与远程词表缓存
 - [x] 纯函数判定与自动化测试

@@ -9,7 +9,10 @@ binding = "STATE"
 id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
 [vars]
-# 管理员收件箱：推荐一个私有群（建议开启话题）。私聊也可以，但那个私聊就只能当管理员端。
+# 管理员收件箱 ADMIN_CHAT_ID：
+#   方式 A（默认，推荐）：填你自己的 Telegram 数字 uid（@userinfobot 可查），用与 bot 的私聊当管理端。不用建群，也不用改 Group Privacy。
+#   方式 B（可选）：填一个私有群 id（-100 开头），适合多人协作；可开启 Topics 让每个用户自动一个话题（需把 bot 设为管理员并给 Manage Topics）。
+# 注意：这个 chat 只作为管理端，不能再当作用户端。
 # 可以用 `wrangler secret put ADMIN_CHAT_ID`，也可以直接写在这里
 ADMIN_CHAT_ID = ""
 
