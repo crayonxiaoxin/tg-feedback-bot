@@ -27,7 +27,7 @@
 - **不止拦截转发**：`via_bot`、链接与 `@mention`、归一化关键词、频率限制、算术验证、重复文案共六层兜底。
 - **默认极简部署**：直接用你和机器人的私聊当管理端，不需要建群、不需要关 Group Privacy、不需要开 Topics。
 - **可解释**：每条消息的处置结果都带原因码，`/stats` 直接看当日拦截分布；日志只记原因不存正文。
-- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 20 条规则用例 + 17 步端到端冒烟。
+- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 20 条规则用例 + 18 步端到端冒烟。
 - **自托管、无锁定**：单个 `worker.js`（约 880 行），只依赖 Cloudflare KV，MIT 许可。
 
 ## 目录
@@ -193,33 +193,41 @@ npx wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
 
 然后绑定 Webhook（第 4 步）。本地调试用 `npx wrangler dev`；不想装 Node 就直接走 3.1。
 
-### 4. 绑定 Webhook
+### 4. 绑定 Webhook（打开一次 Worker 网址）
+
+部署并填好变量后，用浏览器打开 Worker 地址即可：
+
+```text
+https://tg-feedback-bot.<your-subdomain>.workers.dev
+```
+
+- 页面显示 `tg-feedback-bot ok` 和一行 `webhook registered: https://…`：首次打开时它已用 `BOT_TOKEN` 调 `setWebhook`，把当前网址登记为 Webhook，`secret_token` 取 `WEBHOOK_SECRET`，`allowed_updates` 限定为 `message` / `callback_query`。
+- 只有一行 `tg-feedback-bot ok`：之前已登记过，且访问地址与 Secret 都没变，这次不做任何操作。
+- 出现 `webhook register failed: …`：`BOT_TOKEN` 或 `WEBHOOK_SECRET` 有问题，改完点 **Deploy** 后再打开一次。
+
+登记结果按「访问地址 + Secret」的指纹记在 KV 的 `wh` 键。以后**换了域名、改了 `WEBHOOK_SECRET` 或换了 token**，点完 **Deploy** 再打开一次 Worker 网址就会自动重新登记，不用命令行。登记时带 `drop_pending_updates`，会清掉切换前积压的更新。
+
+<details>
+<summary>手动登记（不打开页面 / 排查时对照）</summary>
 
 ```bash
 export BOT_TOKEN="123456:ABC..."
 export WORKER_HOST="tg-feedback-bot.<your-subdomain>.workers.dev"
-export WEBHOOK_SECRET="与刚才 secret 相同的值"
+export WEBHOOK_SECRET="与 Worker 变量相同的值"
 
 curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   --data-urlencode "url=https://${WORKER_HOST}" \
   --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
   --data-urlencode 'allowed_updates=["message","callback_query"]'
+
+curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 ```
 
-<details>
-<summary>没有命令行：用浏览器地址栏也能绑定 Webhook</summary>
-
-在**无痕窗口**打开下面这个地址（`<...>` 替换成实际值；token 会出现在浏览器历史里，所以建议无痕）：
-
-```text
-https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&secret_token=<WEBHOOK_SECRET>&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D
-```
-
-`allowed_updates` 可以省略（默认接收除成员变动外的所有更新，多余类型会被代码忽略）；`secret_token` 必须与 `WEBHOOK_SECRET` 完全一致。返回 `"ok":true` 即成功。Windows 10/11 与 macOS 自带 `curl`，能开终端的话优先用上面的 `curl` 命令。
+没有终端时，用无痕窗口打开 `https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&secret_token=<WEBHOOK_SECRET>&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D`（token 会留在浏览器历史里）。`getWebhookInfo` 应显示 `url` 正确、`pending_update_count` 为 0、没有 `last_error_message`。
 
 </details>
 
-返回 `"ok":true` 即成功。然后用 5 分钟按下面的表过一遍自检。
+完成后用 5 分钟按下面的表过一遍自检。
 
 ### 5. 部署后自检
 
@@ -229,9 +237,9 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&sec
 
 | 检查 | 怎么做 | 预期 | 不符时 |
 |---|---|---|---|
-| Worker 在线 | 打开 `https://<worker>.workers.dev` | 显示 `tg-feedback-bot ok` | 地址不对，去 Worker 页面复制实际地址 |
+| Worker 在线 | 打开 `https://<worker>.workers.dev` | 显示 `tg-feedback-bot ok`（首次还会多一行 `webhook registered: …`） | 地址不对，去 Worker 页面复制实际地址 |
 | `WEBHOOK_SECRET` 已生效 | `curl -i -X POST https://<worker>.workers.dev -d '{}'` | `403 forbidden` | 返回 `200 OK`：Secret 没保存上或改完没点 **Deploy**；此时任何人都能伪造更新，必须修 |
-| Secret 值一致 | 上条命令加上 `-H "X-Telegram-Bot-Api-Secret-Token: <你的值>" -H 'content-type: application/json' -d '{"update_id":1}'` | `200 OK` | `403`：两边值不一致（留意首尾空格），改 Secret 或重新 `setWebhook` |
+| Secret 值一致 | 上条命令加上 `-H "X-Telegram-Bot-Api-Secret-Token: <你的值>" -H 'content-type: application/json' -d '{"update_id":1}'` | `200 OK` | `403`：两边值不一致（留意首尾空格）；改完 Secret 点 **Deploy**，再打开一次 Worker 网址重新登记 |
 | Webhook 状态 | `getWebhookInfo` | `url` 是 Worker 地址，`pending_update_count` 为 0，没有 `last_error_message` | `Wrong response 403` → secret 不一致；`Wrong response 500` → 缺变量，看下条 |
 | 绑定与变量 | Worker → **Settings → Bindings**、**Variables and Secrets** | 有 `STATE` → KV；`ADMIN_CHAT_ID`、`BOT_TOKEN`、`WEBHOOK_SECRET` 三项齐全 | 缺 `STATE` 按 3.1 末段手动建 KV 补 id；缺变量补加后再点 **Deploy** |
 
@@ -285,7 +293,7 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&sec
    curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook?drop_pending_updates=true"
    ```
 
-3. 执行上面的 `setWebhook`。
+3. 打开一次 Worker 网址让它自动登记（第 4 步；登记时同样带 `drop_pending_updates`），或执行上面的手动 `setWebhook`。
 
 ## 配置项
 
@@ -368,6 +376,7 @@ https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&sec
 | `kw` / `kwc` | 动态词表 / 远程词表缓存 | 永久 / 7 天 |
 | `dup:{hash}` | 重复文案去重记录 | 1 天 |
 | `st:{YYYY-MM-DD}` | 当日统计 | 8 天 |
+| `wh` | 自动登记 Webhook 的指纹（访问地址 + Secret），变化时才重新 `setWebhook` | 永久 |
 
 **配额提示**：Cloudflare KV 免费额度为每天 **1,000 次写入**。每条放行消息大约产生 4–5 次写入（频率窗口、统计、首次昵称缓存，以及非话题模式的消息映射；方式 B 开启话题后少一次映射写入），因此日均 **200–250 条消息以内**无需付费。超出后可升级 Workers 付费计划（KV 写入 $0.50 / 百万次），或将 `STATE` 替换为 D1 / Upstash 等存储。
 
@@ -380,7 +389,7 @@ npm test
 | 测试 | 内容 |
 |---|---|
 | `tests/run.mjs` | 20 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、归一化绕过、关键词与正则、层级优先级 |
-| `tests/smoke.mjs` | 17 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计 → 动态词表」完整链路 |
+| `tests/smoke.mjs` | 18 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计 → 动态词表」完整链路 |
 
 修改规则、词表或判定顺序时请先跑一遍测试。新增规则建议同时补充用例，并保持 `inspect()` 无副作用。
 
@@ -418,7 +427,7 @@ npm test
 <details>
 <summary><b>给机器人发消息完全没反应（用户侧）</b></summary>
 
-先看 Worker 日志：命令行用 `wrangler tail`，Dashboard 则在该 Worker 的 **Logs → Begin log stream**。若日志里连请求都没有，说明 Webhook 未生效或 `WEBHOOK_SECRET` 与 `setWebhook` 的 `secret_token` 不一致（此时 Worker 返回 403）。用 `getWebhookInfo` 确认 `url` 正确且 `last_error_message` 为空。
+先看 Worker 日志：命令行用 `wrangler tail`，Dashboard 则在该 Worker 的 **Logs → Begin log stream**。若日志里连请求都没有，说明 Webhook 未生效或 `WEBHOOK_SECRET` 与 `setWebhook` 的 `secret_token` 不一致（此时 Worker 返回 403）。用 `getWebhookInfo` 确认 `url` 正确且 `last_error_message` 为空；最省事的修法是打开一次 Worker 网址，让它按当前地址和 Secret 重新登记。
 </details>
 
 <details>
@@ -464,6 +473,7 @@ npm test
 ## 安全说明
 
 - **Webhook 校验**：设置 `WEBHOOK_SECRET` 后，所有不带正确 `X-Telegram-Bot-Api-Secret-Token` 的请求直接返回 403。建议始终设置。
+- **自动登记不接收外部参数**：`GET` 触发的 `setWebhook` 只用 Worker 自己的 `BOT_TOKEN`、`WEBHOOK_SECRET` 和本次访问的域名，不接受查询参数；重复访问只在指纹变化时才调用 Telegram。
 - **管理员边界**：只有 `ADMIN_CHAT_ID` 对应的 chat 被视为管理员端。方式 A 下该 chat 就是你和 bot 的私聊，只有你本人；方式 B 下设置 `ADMIN_IDS` 可限定群内哪些成员能执行命令与点击回调。
 - **回复对象校验**：`/ban` `/info` 等命令通过话题映射或消息映射定位用户；验证回调校验 `from.id` 与目标用户一致，避免他人代答；待审回调校验来源 chat 与操作者。
 - **不存储敏感内容**：KV 只保存计数、映射、哈希（重复文案用 `cyrb53` 只存摘要）与昵称缓存，日志不写入消息正文。

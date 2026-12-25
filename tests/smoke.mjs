@@ -112,10 +112,40 @@ async function step(name, fn) {
   }
 }
 
-await step('GET health check returns 200', async () => {
+await step('GET health check returns 200 and registers the webhook', async () => {
   const res = await worker.fetch(new Request('https://worker.test/', { method: 'GET' }), env, {});
   assert.equal(res.status, 200);
-  assert.match(await res.text(), /ok/);
+  const body = await res.text();
+  assert.match(body, /tg-feedback-bot ok/);
+  assert.match(body, /webhook registered: https:\/\/worker\.test/);
+  const reg = calls.filter((c) => c.method === 'setWebhook');
+  assert.equal(reg.length, 1);
+  assert.equal(reg[0].payload.url, 'https://worker.test');
+  assert.equal(reg[0].payload.secret_token, SECRET);
+  assert.deepEqual(reg[0].payload.allowed_updates, ['message', 'callback_query']);
+  assert.equal(reg[0].payload.drop_pending_updates, true);
+});
+
+await step('GET again is a no-op; changed secret or origin re-registers', async () => {
+  const hit = (e, url = 'https://worker.test/') =>
+    worker.fetch(new Request(url, { method: 'GET' }), e, {});
+  assert.match(await (await hit(env)).text(), /^tg-feedback-bot ok$/);
+  assert.equal(calls.filter((c) => c.method === 'setWebhook').length, 0, 'same fingerprint skips setWebhook');
+
+  const rotated = { ...env, WEBHOOK_SECRET: 'rotated' };
+  assert.match(await (await hit(rotated)).text(), /webhook registered: https:\/\/worker\.test/);
+  let reg = calls.filter((c) => c.method === 'setWebhook');
+  assert.equal(reg.length, 1);
+  assert.equal(reg[0].payload.secret_token, 'rotated');
+
+  calls = [];
+  assert.match(await (await hit(rotated, 'https://new.example.org/')).text(), /webhook registered: https:\/\/new\.example\.org/);
+  reg = calls.filter((c) => c.method === 'setWebhook');
+  assert.equal(reg.length, 1);
+  assert.equal(reg[0].payload.url, 'https://new.example.org');
+
+  // restore fingerprint for the default env so later steps see a quiet GET
+  await hit(env);
 });
 
 await step('POST without secret header is rejected', async () => {

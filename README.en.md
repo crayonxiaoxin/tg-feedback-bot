@@ -26,7 +26,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
 - **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
-- **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus a 17-step end-to-end smoke test.
+- **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus an 18-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
 
 ## Features
@@ -172,33 +172,41 @@ npx wrangler secret put WEBHOOK_SECRET     # e.g. openssl rand -hex 24
 
 Then register the webhook (step 4). Use `npx wrangler dev` for local testing; without Node installed, just use 3.1.
 
-### 4. Register the webhook
+### 4. Register the webhook (open the Worker URL once)
+
+After deploying and filling in the variables, open the Worker URL in a browser:
+
+```text
+https://tg-feedback-bot.<your-subdomain>.workers.dev
+```
+
+- The page shows `tg-feedback-bot ok` plus a `webhook registered: https://…` line on the first visit: it called `setWebhook` with `BOT_TOKEN`, registered the current origin, used `WEBHOOK_SECRET` as `secret_token` and limited `allowed_updates` to `message` / `callback_query`.
+- Only `tg-feedback-bot ok`: the webhook was already registered with the same origin and secret, so nothing is called this time.
+- `webhook register failed: …`: `BOT_TOKEN` or `WEBHOOK_SECRET` is wrong; fix it, click **Deploy** and open the URL again.
+
+The result is cached as a fingerprint of origin + secret in KV key `wh`. Later, after **changing the domain, rotating `WEBHOOK_SECRET` or replacing the token**, click **Deploy** and open the Worker URL once more to re-register — no terminal involved. Registration passes `drop_pending_updates`, clearing any backlog from before the switch.
+
+<details>
+<summary>Manual registration (no page visit / for troubleshooting)</summary>
 
 ```bash
 export BOT_TOKEN="123456:ABC..."
 export WORKER_HOST="tg-feedback-bot.<your-subdomain>.workers.dev"
-export WEBHOOK_SECRET="same value as the secret above"
+export WEBHOOK_SECRET="same value as the Worker variable"
 
 curl -s "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   --data-urlencode "url=https://${WORKER_HOST}" \
   --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
   --data-urlencode 'allowed_updates=["message","callback_query"]'
+
+curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 ```
 
-<details>
-<summary>No terminal? Register the webhook from the browser address bar</summary>
-
-Open this URL in a **private/incognito window** (the token shows up in browser history otherwise), replacing the placeholders:
-
-```text
-https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&secret_token=<WEBHOOK_SECRET>&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D
-```
-
-`allowed_updates` may be omitted (the default receives everything except membership updates; extra types are ignored by the code). `secret_token` must match `WEBHOOK_SECRET` exactly. A response of `"ok":true` means success. Windows 10/11 and macOS ship with `curl`, so prefer the command above when a terminal is available.
+Without a terminal, open `https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<WORKER_HOST>&secret_token=<WEBHOOK_SECRET>&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D` in an incognito window (the token lands in browser history). `getWebhookInfo` should show the right `url`, `pending_update_count` 0 and no `last_error_message`.
 
 </details>
 
-Expect `"ok":true`, then spend five minutes on the checklist below.
+Then spend five minutes on the checklist below.
 
 ### 5. Post-deploy checklist
 
@@ -208,9 +216,9 @@ Work top to bottom: ① and ② need no messages and catch most misconfiguration
 
 | Check | How | Expected | If not |
 |---|---|---|---|
-| Worker is live | open `https://<worker>.workers.dev` | `tg-feedback-bot ok` | wrong host; copy the real URL from the Worker page |
+| Worker is live | open `https://<worker>.workers.dev` | `tg-feedback-bot ok` (plus a `webhook registered: …` line on the first visit) | wrong host; copy the real URL from the Worker page |
 | `WEBHOOK_SECRET` is active | `curl -i -X POST https://<worker>.workers.dev -d '{}'` | `403 forbidden` | `200 OK` means the secret was not saved or **Deploy** was not clicked — anyone could forge updates, fix it |
-| Secret matches | same command plus `-H "X-Telegram-Bot-Api-Secret-Token: <your value>" -H 'content-type: application/json' -d '{"update_id":1}'` | `200 OK` | `403`: the two values differ (watch whitespace); change the secret or re-run `setWebhook` |
+| Secret matches | same command plus `-H "X-Telegram-Bot-Api-Secret-Token: <your value>" -H 'content-type: application/json' -d '{"update_id":1}'` | `200 OK` | `403`: the two values differ (watch whitespace); fix the secret, click **Deploy**, then open the Worker URL again to re-register |
 | Webhook state | `getWebhookInfo` | `url` is the Worker URL, `pending_update_count` 0, no `last_error_message` | `Wrong response 403` → secret mismatch; `Wrong response 500` → missing variable, see next row |
 | Bindings and variables | Worker → **Settings → Bindings**, **Variables and Secrets** | `STATE` → KV; `ADMIN_CHAT_ID`, `BOT_TOKEN`, `WEBHOOK_SECRET` all present | no `STATE`: create a KV by hand and add its id as described at the end of 3.1; missing variables: add them and click **Deploy** |
 
@@ -255,11 +263,13 @@ No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often
 
 ### 6. Migrating from Livegram
 
-A bot token can only have one consumer. Unbind the bot in `@LivegramBot`, or `/revoke` in `@BotFather` and update `BOT_TOKEN`. Then drop the old webhook and register the new one:
+A bot token can only have one consumer. Unbind the bot in `@LivegramBot`, or `/revoke` in `@BotFather` and update `BOT_TOKEN`. Then clear the old webhook:
 
 ```bash
 curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook?drop_pending_updates=true"
 ```
+
+Now open the Worker URL once (step 4) so it registers itself — registration also passes `drop_pending_updates` — or run the manual `setWebhook` from step 4.
 
 ## Configuration
 
@@ -339,6 +349,7 @@ All state lives in the KV namespace bound as `STATE`:
 | `kw` / `kwc` | Dynamic keywords / remote wordlist cache | forever / 7 days |
 | `dup:{hash}` | Duplicate-text tracker | 1 day |
 | `st:{YYYY-MM-DD}` | Daily stats | 8 days |
+| `wh` | Fingerprint of the auto-registered webhook (origin + secret); `setWebhook` is only called when it changes | forever |
 
 **Quota note**: the Cloudflare KV free tier allows 1,000 writes per day. Each relayed message costs roughly 4–5 writes (rate window, stats, first nickname cache, and the non-topic message map; enabling Topics in Mode B saves one map write). That comfortably covers roughly **200–250 messages per day**. Beyond that, upgrade to the Workers paid plan (KV writes $0.50 / million) or swap `STATE` for D1 / Upstash.
 
@@ -351,7 +362,7 @@ npm test
 | Suite | Coverage |
 |---|---|
 | `tests/run.mjs` | 20 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, normalization bypasses, keywords and regex, layer precedence |
-| `tests/smoke.mjs` | 17-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
+| `tests/smoke.mjs` | 18-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.
 
@@ -372,7 +383,7 @@ A private chat maps to one account. For shared handling switch to Mode B: create
 <details>
 <summary><b>The bot never responds (user side)</b></summary>
 
-Check the Worker logs with `wrangler tail`, or **Logs → Begin log stream** in the dashboard. If no request arrives at all, the webhook is not registered or `WEBHOOK_SECRET` does not match the `secret_token` given to `setWebhook` (the Worker answers 403). Verify with `getWebhookInfo` that `url` is right and `last_error_message` is empty.
+Check the Worker logs with `wrangler tail`, or **Logs → Begin log stream** in the dashboard. If no request arrives at all, the webhook is not registered or `WEBHOOK_SECRET` does not match the `secret_token` given to `setWebhook` (the Worker answers 403). Verify with `getWebhookInfo` that `url` is right and `last_error_message` is empty; the easiest fix is to open the Worker URL once so it re-registers with the current origin and secret.
 </details>
 
 <details>
@@ -415,6 +426,7 @@ One Worker instance serves one bot and one admin side (one private chat or one g
 ## Security notes
 
 - **Webhook validation**: with `WEBHOOK_SECRET` set, requests without the correct header get a 403. Keep it set.
+- **Auto-registration takes no external input**: the `GET`-triggered `setWebhook` only uses the Worker's own `BOT_TOKEN`, `WEBHOOK_SECRET` and the origin of the request, never query parameters; repeat visits only reach Telegram when the fingerprint changes.
 - **Admin boundary**: only `ADMIN_CHAT_ID` is treated as the admin side. In Mode A that is your own chat with the bot; in Mode B, `ADMIN_IDS` restricts which group members may run commands and click callbacks.
 - **Reply target checks**: commands resolve the user via topic mapping or message mapping; captcha callbacks verify `from.id` equals the target uid; review callbacks verify the origin chat and operator.
 - **No sensitive content at rest**: KV stores counters, mappings, a `cyrb53` digest for duplicate detection (never raw text for tracking), and a nickname cache. Logs never include message bodies.

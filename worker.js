@@ -839,6 +839,27 @@ async function handleAdminMessage(m, env) {
   await relayToUser(m, env, Number(uid));
 }
 
+/* ------------------------------ webhook self-registration ------------------------------ */
+
+// Called on GET so that opening the Worker URL once registers (or repairs) the webhook.
+// The fingerprint of origin + secret is cached in KV: repeat visits cost one KV read and
+// no Telegram call. Dropping pending updates on (re)registration keeps stale backlogs out.
+async function ensureWebhook(origin, env) {
+  if (!env.STATE || !env.BOT_TOKEN) return '';
+  const fp = cyrb53(`${origin}|${env.WEBHOOK_SECRET || ''}`);
+  if ((await env.STATE.get('wh')) === fp) return '';
+  const payload = {
+    url: origin,
+    allowed_updates: ['message', 'callback_query'],
+    drop_pending_updates: true,
+  };
+  if (env.WEBHOOK_SECRET) payload.secret_token = env.WEBHOOK_SECRET;
+  const res = await tg(env, 'setWebhook', payload);
+  if (!res.ok) return `webhook register failed: ${res.description || 'unknown'}`;
+  await env.STATE.put('wh', fp);
+  return `webhook registered: ${origin}`;
+}
+
 /* ------------------------------ entrypoint ------------------------------ */
 
 async function handleUpdate(update, env) {
@@ -859,7 +880,15 @@ async function handleUpdate(update, env) {
 
 export default {
   async fetch(request, env, ctx) {
-    if (request.method === 'GET') return new Response('tg-feedback-bot ok');
+    if (request.method === 'GET') {
+      let note = '';
+      try {
+        note = await ensureWebhook(new URL(request.url).origin, env);
+      } catch (e) {
+        console.log('SETUP_ERR', (e && e.stack) || e);
+      }
+      return new Response(`tg-feedback-bot ok${note ? `\n${note}` : ''}`);
+    }
     if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
     if (!env.STATE || !env.BOT_TOKEN || !env.ADMIN_CHAT_ID) {
       return new Response('missing env: need STATE KV, BOT_TOKEN, ADMIN_CHAT_ID', { status: 500 });
