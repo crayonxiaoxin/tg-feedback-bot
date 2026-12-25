@@ -112,18 +112,34 @@ async function step(name, fn) {
   }
 }
 
-await step('GET health check returns 200 and registers the webhook', async () => {
+await step('GET health check returns 200, registers the webhook and the command menu', async () => {
   const res = await worker.fetch(new Request('https://worker.test/', { method: 'GET' }), env, {});
   assert.equal(res.status, 200);
   const body = await res.text();
   assert.match(body, /tg-feedback-bot ok/);
   assert.match(body, /webhook registered: https:\/\/worker\.test/);
+  assert.match(body, /command menu set/);
   const reg = calls.filter((c) => c.method === 'setWebhook');
   assert.equal(reg.length, 1);
   assert.equal(reg[0].payload.url, 'https://worker.test');
   assert.equal(reg[0].payload.secret_token, SECRET);
   assert.deepEqual(reg[0].payload.allowed_updates, ['message', 'callback_query']);
   assert.equal(reg[0].payload.drop_pending_updates, true);
+
+  const cmds = calls.filter((c) => c.method === 'setMyCommands');
+  assert.equal(cmds.length, 2);
+  const userScope = cmds.find((c) => !c.payload.scope);
+  assert.deepEqual(userScope.payload.commands, [{ command: 'start', description: '开始使用 / Start' }]);
+  const adminScope = cmds.find((c) => c.payload.scope);
+  assert.deepEqual(adminScope.payload.scope, { type: 'chat', chat_id: Number(ADMIN_CHAT) });
+  const names = adminScope.payload.commands.map((c) => c.command).sort();
+  assert.deepEqual(names, ['addkw', 'ban', 'delkw', 'help', 'id', 'info', 'listkw', 'reset', 'stats', 'trust', 'unban'].sort());
+  assert.ok(adminScope.payload.commands.every((c) => c.description && c.description.length <= 256));
+
+  const btn = calls.find((c) => c.method === 'setChatMenuButton');
+  assert.ok(btn, 'menu button set');
+  assert.deepEqual(btn.payload, { chat_id: Number(ADMIN_CHAT), menu_button: { type: 'commands' } });
+  assert.ok(await kv.get('cm'), 'command menu fingerprint cached');
 });
 
 await step('GET again is a no-op; changed secret or origin re-registers', async () => {
@@ -131,6 +147,11 @@ await step('GET again is a no-op; changed secret or origin re-registers', async 
     worker.fetch(new Request(url, { method: 'GET' }), e, {});
   assert.match(await (await hit(env)).text(), /^tg-feedback-bot ok$/);
   assert.equal(calls.filter((c) => c.method === 'setWebhook').length, 0, 'same fingerprint skips setWebhook');
+  assert.equal(
+    calls.filter((c) => c.method === 'setMyCommands' || c.method === 'setChatMenuButton').length,
+    0,
+    'same command fingerprint skips the menu calls'
+  );
 
   const rotated = { ...env, WEBHOOK_SECRET: 'rotated' };
   assert.match(await (await hit(rotated)).text(), /webhook registered: https:\/\/worker\.test/);
@@ -146,6 +167,26 @@ await step('GET again is a no-op; changed secret or origin re-registers', async 
 
   // restore fingerprint for the default env so later steps see a quiet GET
   await hit(env);
+});
+
+await step('command menu re-registers only when the admin chat changes', async () => {
+  const hit = (e) => worker.fetch(new Request('https://worker.test/', { method: 'GET' }), e, {});
+  const other = { ...env, ADMIN_CHAT_ID: '-100999' };
+  const body = await (await hit(other)).text();
+  assert.match(body, /^tg-feedback-bot ok\ncommand menu set/m);
+  assert.equal(calls.filter((c) => c.method === 'setWebhook').length, 0, 'webhook untouched');
+  const scoped = calls.filter((c) => c.method === 'setMyCommands' && c.payload.scope);
+  assert.equal(scoped.length, 1);
+  assert.equal(scoped[0].payload.scope.chat_id, -100999);
+  const btns = calls.filter((c) => c.method === 'setChatMenuButton');
+  assert.equal(btns.length, 1);
+  assert.equal(btns[0].payload.chat_id, -100999);
+
+  calls = [];
+  await hit(env); // restores the default fingerprint
+  const restored = calls.filter((c) => c.method === 'setMyCommands' && c.payload.scope);
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].payload.scope.chat_id, Number(ADMIN_CHAT));
 });
 
 await step('POST without secret header is rejected', async () => {

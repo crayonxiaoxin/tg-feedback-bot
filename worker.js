@@ -874,6 +874,48 @@ async function ensureWebhook(origin, env) {
   return `webhook registered: ${origin}`;
 }
 
+/* ------------------------------ command menu ------------------------------ */
+
+// setMyCommands is scoped: normal users only see /start, while the admin chat gets the
+// full admin command list (Telegram shows the most specific scope). Registered on GET
+// together with the webhook, and cached by admin chat + command list.
+const USER_COMMANDS = [{ command: 'start', description: '开始使用 / Start' }];
+
+const ADMIN_COMMANDS = [
+  { command: 'ban', description: '封禁用户（回复其消息或填 uid）' },
+  { command: 'unban', description: '解除封禁' },
+  { command: 'trust', description: '永久信任，跳过验证' },
+  { command: 'reset', description: '重置该用户的验证状态' },
+  { command: 'info', description: '查看用户状态' },
+  { command: 'stats', description: '今日放行 / 待审 / 拦截统计' },
+  { command: 'addkw', description: '添加屏蔽词或 re:正则' },
+  { command: 'delkw', description: '删除屏蔽词' },
+  { command: 'listkw', description: '查看词表' },
+  { command: 'id', description: '回显 chat_id / user_id' },
+  { command: 'help', description: '命令列表与用法' },
+];
+
+async function ensureCommands(env) {
+  if (!env.STATE || !env.BOT_TOKEN || !env.ADMIN_CHAT_ID) return '';
+  const fp = cyrb53(`cm|${env.ADMIN_CHAT_ID}|${JSON.stringify([USER_COMMANDS, ADMIN_COMMANDS])}`);
+  if ((await env.STATE.get('cm')) === fp) return '';
+  const raw = String(env.ADMIN_CHAT_ID);
+  const chatId = /^-?\d+$/.test(raw) ? Number(raw) : raw;
+  const userRes = await tg(env, 'setMyCommands', { commands: USER_COMMANDS });
+  const adminRes = await tg(env, 'setMyCommands', {
+    commands: ADMIN_COMMANDS,
+    scope: { type: 'chat', chat_id: chatId },
+  });
+  const btnRes = await tg(env, 'setChatMenuButton', {
+    chat_id: chatId,
+    menu_button: { type: 'commands' },
+  });
+  const failed = [userRes, adminRes, btnRes].find((r) => !r.ok);
+  if (failed) return `command menu failed: ${failed.description || 'unknown'}`;
+  await env.STATE.put('cm', fp);
+  return 'command menu set (admin 11 commands, users /start)';
+}
+
 /* ------------------------------ entrypoint ------------------------------ */
 
 async function handleUpdate(update, env) {
@@ -897,7 +939,12 @@ export default {
     if (request.method === 'GET') {
       let note = '';
       try {
-        note = await ensureWebhook(new URL(request.url).origin, env);
+        const lines = [];
+        const w = await ensureWebhook(new URL(request.url).origin, env);
+        if (w) lines.push(w);
+        const c = await ensureCommands(env);
+        if (c) lines.push(c);
+        note = lines.join('\n');
       } catch (e) {
         console.log('SETUP_ERR', (e && e.stack) || e);
       }

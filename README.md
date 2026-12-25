@@ -27,7 +27,7 @@
 - **不止拦截转发**：`via_bot`、链接与 `@mention`、归一化关键词、频率限制、算术验证、重复文案共六层兜底。
 - **默认极简部署**：直接用你和机器人的私聊当管理端，不需要建群、不需要关 Group Privacy、不需要开 Topics。
 - **可解释**：每条消息的处置结果都带原因码，`/stats` 直接看当日拦截分布；日志只记原因不存正文。
-- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 20 条规则用例 + 19 步端到端冒烟。
+- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 20 条规则用例 + 20 步端到端冒烟。
 - **自托管、无锁定**：单个 `worker.js`（约 880 行），只依赖 Cloudflare KV，MIT 许可。
 
 ## 目录
@@ -59,7 +59,7 @@
 | 入口风控 | 转发消息、`via_bot`、媒体类型开关、链接/提及/手机号、关键词（归一化 + 正则）、频率限制、算术验证、重复文案 |
 | 首次验证 | 本地生成四选一算术题，800ms 内点击判为脚本；答错 3 次锁定 1 小时；通过后 30 天免验证 |
 | 关键词 | `KEYWORDS_LOCAL` 环境变量、`/addkw` 动态词表、`BLOCKLIST_URL` 远程词表（15 分钟懒刷新、KV 缓存 7 天） |
-| 管理命令 | `/ban` `/unban` `/trust` `/reset` `/info` `/stats` `/addkw` `/delkw` `/listkw` `/id` `/help` |
+| 管理命令 | `/ban` `/unban` `/trust` `/reset` `/info` `/stats` `/addkw` `/delkw` `/listkw` `/id` `/help`；打开 Worker 网址时自动注册命令菜单（管理端 11 条，普通用户仅 `/start`） |
 | 安全 | 校验 `X-Telegram-Bot-Api-Secret-Token` 请求头；管理员操作仅限 `ADMIN_CHAT_ID`；`ADMIN_IDS` 可细分管理员 |
 | 运行环境 | Cloudflare Workers 免费套餐 + KV，无需服务器、数据库或外部 API |
 
@@ -201,11 +201,11 @@ npx wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
 https://tg-feedback-bot.<your-subdomain>.workers.dev
 ```
 
-- 页面显示 `tg-feedback-bot ok` 和一行 `webhook registered: https://…`：首次打开时它已用 `BOT_TOKEN` 调 `setWebhook`，把当前网址登记为 Webhook，`secret_token` 取 `WEBHOOK_SECRET`，`allowed_updates` 限定为 `message` / `callback_query`。
-- 只有一行 `tg-feedback-bot ok`：之前已登记过，且访问地址与 Secret 都没变，这次不做任何操作。
-- 出现 `webhook register failed: …`：`BOT_TOKEN` 或 `WEBHOOK_SECRET` 有问题，改完点 **Deploy** 后再打开一次。
+- 页面显示 `tg-feedback-bot ok` 和一行 `webhook registered: https://…`：首次打开时它已用 `BOT_TOKEN` 调 `setWebhook`，把当前网址登记为 Webhook，`secret_token` 取 `WEBHOOK_SECRET`，`allowed_updates` 限定为 `message` / `callback_query`。同时还调 `setMyCommands` 注册命令菜单：管理端聊天是 11 条管理命令（并设好菜单按钮），其他用户只看到 `/start`。
+- 只有一行 `tg-feedback-bot ok`：之前已登记过，且访问地址、Secret、管理员 chat 与命令列表都没变，这次不做任何操作。
+- 出现 `webhook register failed: …` 或 `command menu failed: …`：`BOT_TOKEN` / `WEBHOOK_SECRET` / `ADMIN_CHAT_ID` 有问题，改完点 **Deploy** 后再打开一次。
 
-登记结果按「访问地址 + Secret」的指纹记在 KV 的 `wh` 键。以后**换了域名、改了 `WEBHOOK_SECRET` 或换了 token**，点完 **Deploy** 再打开一次 Worker 网址就会自动重新登记，不用命令行。登记时带 `drop_pending_updates`，会清掉切换前积压的更新。
+登记结果按「访问地址 + Secret」的指纹记在 KV 的 `wh` 键。以后**换了域名、改了 `WEBHOOK_SECRET` 或换了 token**，点完 **Deploy** 再打开一次 Worker 网址就会自动重新登记，不用命令行。登记时带 `drop_pending_updates`，会清掉切换前积压的更新。命令菜单按「管理员 chat + 命令列表」的指纹记在 `cm` 键，换了 `ADMIN_CHAT_ID` 或升级到命令列表不同的版本后，同样再打开一次 Worker 网址即可重新注册。
 
 <details>
 <summary>手动登记（不打开页面 / 排查时对照）</summary>
@@ -250,6 +250,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `/id` | 回复 `chat_id: …`、`thread_id: -`、`user_id: …`；`chat_id` 必须和 `ADMIN_CHAT_ID` 完全一致 |
 | `/stats` | `📊 今日 (…, UTC+8) 放行 0 · 待审 0 · 拦截 0`（刚部署应为 0） |
 | `/help` | 命令列表 |
+| 输入 `/` | 弹出 11 条管理命令菜单（没看到就重开一次对话） |
 
 三条都没回应（且 ① 全部通过）：`ADMIN_CHAT_ID` 填错（最常见是填成了 bot 的 id，或 uid 前多了 `-`）；方式 B 还可能是没关 Group Privacy。
 
@@ -326,6 +327,8 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 
 在管理端（与机器人的私聊，或管理群）中发送。也可以**回复某条转发的消息**，或在**该用户的话题内**发送（仅方式 B），此时会自动找到对应用户，无需填写 uid。
 
+打开过 Worker 网址后，管理端聊天输入 `/` 会弹出这 11 条命令的菜单，并出现菜单按钮（Telegram 客户端有缓存，没看到就重开一次该对话）；普通用户的输入提示里只有 `/start`。
+
 | 命令 | 说明 |
 |---|---|
 | `/ban [uid]` | 封禁用户，之后其所有消息（含命令）静默忽略 |
@@ -377,6 +380,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `dup:{hash}` | 重复文案去重记录 | 1 天 |
 | `st:{YYYY-MM-DD}` | 当日统计 | 8 天 |
 | `wh` | 自动登记 Webhook 的指纹（访问地址 + Secret），变化时才重新 `setWebhook` | 永久 |
+| `cm` | 自动登记命令菜单的指纹（管理员 chat + 命令列表），变化时才重新 `setMyCommands` / `setChatMenuButton` | 永久 |
 
 **配额提示**：Cloudflare KV 免费额度为每天 **1,000 次写入**。每条放行消息大约产生 4–5 次写入（频率窗口、统计、首次昵称缓存，以及非话题模式的消息映射；方式 B 开启话题后少一次映射写入），因此日均 **200–250 条消息以内**无需付费。超出后可升级 Workers 付费计划（KV 写入 $0.50 / 百万次），或将 `STATE` 替换为 D1 / Upstash 等存储。
 
@@ -389,7 +393,7 @@ npm test
 | 测试 | 内容 |
 |---|---|
 | `tests/run.mjs` | 20 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、归一化绕过、关键词与正则、层级优先级 |
-| `tests/smoke.mjs` | 19 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计 → 动态词表」完整链路 |
+| `tests/smoke.mjs` | 20 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计 → 动态词表」完整链路 |
 
 修改规则、词表或判定顺序时请先跑一遍测试。新增规则建议同时补充用例，并保持 `inspect()` 无副作用。
 

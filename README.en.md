@@ -26,7 +26,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
 - **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
-- **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus a 19-step end-to-end smoke test.
+- **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus a 20-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
 
 ## Features
@@ -42,7 +42,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 | Inbound filtering | Forwards, `via_bot`, blocked media kinds, links/mentions/phones, normalized keywords (plus `re:` regex), rate limit, captcha, duplicate text |
 | First-time captcha | Locally generated 4-choice arithmetic question; clicks under 800ms are rejected; 3 wrong answers lock for 1 hour; verification valid 30 days |
 | Keyword sources | `KEYWORDS_LOCAL` env var, dynamic `/addkw` list, remote `BLOCKLIST_URL` (lazy refresh every 15 min, KV cache 7 days) |
-| Admin commands | `/ban` `/unban` `/trust` `/reset` `/info` `/stats` `/addkw` `/delkw` `/listkw` `/id` `/help` |
+| Admin commands | `/ban` `/unban` `/trust` `/reset` `/info` `/stats` `/addkw` `/delkw` `/listkw` `/id` `/help`; opening the Worker URL registers the command menu (11 admin commands for the admin chat, `/start` only for users) |
 | Security | Validates `X-Telegram-Bot-Api-Secret-Token`; admin actions limited to `ADMIN_CHAT_ID`; optional `ADMIN_IDS` allowlist |
 
 ## How it works
@@ -180,11 +180,11 @@ After deploying and filling in the variables, open the Worker URL in a browser:
 https://tg-feedback-bot.<your-subdomain>.workers.dev
 ```
 
-- The page shows `tg-feedback-bot ok` plus a `webhook registered: https://…` line on the first visit: it called `setWebhook` with `BOT_TOKEN`, registered the current origin, used `WEBHOOK_SECRET` as `secret_token` and limited `allowed_updates` to `message` / `callback_query`.
-- Only `tg-feedback-bot ok`: the webhook was already registered with the same origin and secret, so nothing is called this time.
-- `webhook register failed: …`: `BOT_TOKEN` or `WEBHOOK_SECRET` is wrong; fix it, click **Deploy** and open the URL again.
+- The page shows `tg-feedback-bot ok` plus a `webhook registered: https://…` line on the first visit: it called `setWebhook` with `BOT_TOKEN`, registered the current origin, used `WEBHOOK_SECRET` as `secret_token` and limited `allowed_updates` to `message` / `callback_query`. It also calls `setMyCommands` to register the command menu: 11 admin commands for the admin chat (with a commands menu button), `/start` only for everyone else.
+- Only `tg-feedback-bot ok`: the webhook, origin, secret, admin chat and command list are all unchanged, so nothing is called this time.
+- `webhook register failed: …` or `command menu failed: …`: `BOT_TOKEN` / `WEBHOOK_SECRET` / `ADMIN_CHAT_ID` is wrong; fix it, click **Deploy** and open the URL again.
 
-The result is cached as a fingerprint of origin + secret in KV key `wh`. Later, after **changing the domain, rotating `WEBHOOK_SECRET` or replacing the token**, click **Deploy** and open the Worker URL once more to re-register — no terminal involved. Registration passes `drop_pending_updates`, clearing any backlog from before the switch.
+The result is cached as a fingerprint of origin + secret in KV key `wh`. Later, after **changing the domain, rotating `WEBHOOK_SECRET` or replacing the token**, click **Deploy** and open the Worker URL once more to re-register — no terminal involved. Registration passes `drop_pending_updates`, clearing any backlog from before the switch. The command menu is cached as a fingerprint of admin chat + command list in KV key `cm`; after changing `ADMIN_CHAT_ID` or upgrading to a version with a different command list, open the Worker URL once more to re-register it.
 
 <details>
 <summary>Manual registration (no page visit / for troubleshooting)</summary>
@@ -229,6 +229,7 @@ Work top to bottom: ① and ② need no messages and catch most misconfiguration
 | `/id` | `chat_id: …`, `thread_id: -`, `user_id: …`; `chat_id` must equal `ADMIN_CHAT_ID` exactly |
 | `/stats` | `📊 今日 (…, UTC+8) 放行 0 · 待审 0 · 拦截 0` (all zero right after deploy) |
 | `/help` | the command list |
+| type `/` | the 11-command admin menu appears (reopen the chat if not) |
 
 No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often the bot's id, or a uid with a stray leading `-`); in Mode B it can also be Group Privacy still enabled.
 
@@ -302,6 +303,8 @@ Minimal setup: Mode A only needs `ADMIN_CHAT_ID`, `BOT_TOKEN` and `WEBHOOK_SECRE
 
 Send them in the admin side (your private chat with the bot, or the admin group). You may also **reply to a relayed message**, or send inside **the user's topic** (Mode B only); the target user is resolved automatically and `uid` is optional.
 
+Once the Worker URL has been opened, typing `/` in the admin chat shows a menu of these 11 commands along with a menu button (Telegram caches menus client-side — reopen the chat if it does not appear yet); regular users only see `/start` in their input hints.
+
 | Command | Description |
 |---|---|
 | `/ban [uid]` | Ban a user; all their later messages, commands included, are silently ignored |
@@ -350,6 +353,7 @@ All state lives in the KV namespace bound as `STATE`:
 | `dup:{hash}` | Duplicate-text tracker | 1 day |
 | `st:{YYYY-MM-DD}` | Daily stats | 8 days |
 | `wh` | Fingerprint of the auto-registered webhook (origin + secret); `setWebhook` is only called when it changes | forever |
+| `cm` | Fingerprint of the auto-registered command menu (admin chat + command list); `setMyCommands` / `setChatMenuButton` only run when it changes | forever |
 
 **Quota note**: the Cloudflare KV free tier allows 1,000 writes per day. Each relayed message costs roughly 4–5 writes (rate window, stats, first nickname cache, and the non-topic message map; enabling Topics in Mode B saves one map write). That comfortably covers roughly **200–250 messages per day**. Beyond that, upgrade to the Workers paid plan (KV writes $0.50 / million) or swap `STATE` for D1 / Upstash.
 
@@ -362,7 +366,7 @@ npm test
 | Suite | Coverage |
 |---|---|
 | `tests/run.mjs` | 20 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, normalization bypasses, keywords and regex, layer precedence |
-| `tests/smoke.mjs` | 19-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
+| `tests/smoke.mjs` | 20-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.
 
