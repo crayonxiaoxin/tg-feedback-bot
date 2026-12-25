@@ -188,7 +188,12 @@ Cloudflare 会直接拉取仓库里的 `worker.js` 和 `wrangler.toml` 来构建
 
 之后每次 `git push` 到 `main` 都会自动部署；改风控规则、词表或 `[vars]` 都只要提交即可。推送到其它分支会走非生产分支流程，不影响线上。
 
-> **为什么变量要写在 `wrangler.toml` 里**：`wrangler deploy` 会用配置文件里的 `[vars]` 覆盖面板里的**明文变量**，但不会动 **Secret**。所以明文配置（`ADMIN_CHAT_ID`、`BLOCK_FORWARD`…）统一放 `wrangler.toml` 提交，面板里只留 `BOT_TOKEN`、`WEBHOOK_SECRET` 两个 Secret，两边就不打架。
+> **为什么不是「先导入仓库 → 再在面板绑 KV → 加变量 → 重新部署」？**  
+> 那是纯面板建 Worker 的常规顺序，对 3.3 成立；但连了 Git 仓库后，构建时执行的 `npx wrangler deploy` 以仓库里的 `wrangler.toml` 为准：
+> - 仓库里的 KV 绑定目前是占位 id，第一次构建就会因 id 无效而失败；
+> - 就算你先在面板绑好 KV、加好变量并点 Deploy 跑通，下一次 `git push` 构建时，wrangler 会用 `wrangler.toml` 覆盖面板里的**明文变量**，面板里单独添加的 KV 绑定也不会保留（**Secret 不受影响**，会一直保留）。
+>
+> 所以 Git 路线要先把 KV id 和明文变量写进 `wrangler.toml` 再导入，面板只负责 `BOT_TOKEN`、`WEBHOOK_SECRET` 两个 Secret；如果你更喜欢「面板里点点点」的顺序，直接看 3.3（不连仓库），顺序就是：建 KV → 建 Worker 并粘贴代码 → 绑定 KV → 加变量与 Secret → Deploy。
 
 #### 3.2 用 Wrangler CLI
 

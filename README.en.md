@@ -167,7 +167,12 @@ Cloudflare pulls `worker.js` and `wrangler.toml` straight from the repository, s
 
 Every later `git push` to `main` deploys automatically; changing filter rules, wordlists or `[vars]` only needs a commit. Pushes to other branches go through the non-production flow and never touch production.
 
-> **Why plain variables belong in `wrangler.toml`**: `wrangler deploy` overwrites **plain-text variables** in the dashboard with the `[vars]` from the config file, but never touches **Secrets**. Keep plain config (`ADMIN_CHAT_ID`, `BLOCK_FORWARD`, …) in `wrangler.toml`, and keep `BOT_TOKEN` / `WEBHOOK_SECRET` as dashboard Secrets only — they will not fight each other.
+> **Why not "import the repo → bind KV in the dashboard → add variables → redeploy"?**  
+> That is the usual order for a purely dashboard-created Worker, and it applies to 3.3. Once a Git repo is connected, though, the build runs `npx wrangler deploy`, which treats `wrangler.toml` in the repo as the source of truth:
+> - the KV binding in the repo currently holds a placeholder id, so the very first build fails on an invalid id;
+> - even if you bind KV, add variables and click Deploy in the dashboard to get it running, the next `git push` build lets wrangler overwrite those **plain-text variables**, and a KV binding added only in the dashboard is not kept either (**Secrets are untouched** and persist).
+>
+> So on the Git route, put the KV id and plain-text variables into `wrangler.toml` before importing, and keep only `BOT_TOKEN` and `WEBHOOK_SECRET` as dashboard Secrets. If you prefer the click-through order, use 3.3 (no repo link): create KV → create Worker and paste code → bind KV → add variables and secrets → Deploy.
 
 #### 3.2 With the Wrangler CLI
 
