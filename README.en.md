@@ -86,7 +86,7 @@ flowchart TD
 
 ## Quick start
 
-Requirements: a Cloudflare account, [`Node.js 18+`](https://nodejs.org/), and a Telegram bot.
+Requirements: a Cloudflare account and a Telegram bot. Routes 3.1 (Git auto-deploy) and 3.3 (paste code in the dashboard) are **entirely browser-based — no local Node.js needed**; only the 3.2 Wrangler CLI route or running the tests locally needs [`Node.js 18+`](https://nodejs.org/) (the `node scripts/render-config.mjs` step in 3.1 runs on Cloudflare's build environment).
 
 `ADMIN_CHAT_ID` decides where your admin side lives. Both modes run the same Worker and differ only in configuration and day-to-day usage — pick one:
 

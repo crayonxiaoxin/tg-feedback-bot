@@ -106,7 +106,7 @@ flowchart TD
 
 ## 快速开始
 
-前置条件：一个 Cloudflare 账号、[`Node.js 18+`](https://nodejs.org/)、一个 Telegram bot。
+前置条件：一个 Cloudflare 账号、一个 Telegram bot。走 3.1（Git 仓库自动部署）或 3.3（面板粘贴代码）**全程在浏览器完成，本地不需要 Node.js**；只有 3.2 的 Wrangler CLI 路线或本地跑测试才需要 [`Node.js 18+`](https://nodejs.org/)（3.1 构建时的 `node scripts/render-config.mjs` 由 Cloudflare 构建环境执行）。
 
 `ADMIN_CHAT_ID` 决定你把"管理端"放在哪里。两种模式共用同一份 Worker 代码，只在配置和日常操作方式上不同，按需要二选一即可：
 
