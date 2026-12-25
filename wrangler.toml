@@ -3,11 +3,16 @@ main = "worker.js"
 compatibility_date = "2025-09-01"
 
 # 部署方式（任选其一，见 README 第 3 步）：
-#   A. Dashboard → Workers & Pages → Create application → Import a repository，选中本仓库。
-#      每次 git push 自动执行 `npx wrangler deploy`，无需复制代码。
-#      只需先在面板创建 KV，把 id 填到下面，并填好 ADMIN_CHAT_ID；BOT_TOKEN / WEBHOOK_SECRET 在 Worker 的 Settings 里加为 Secret。
-#   B. 本地：wrangler kv namespace create STATE → 填 id → wrangler secret put BOT_TOKEN / WEBHOOK_SECRET → wrangler deploy
-# 注意：本文件里的 [vars] 会覆盖面板里的明文变量，明文配置统一写在这里；Secret 不要写进本文件。
+#   A. Dashboard → Workers & Pages → Create application → Import a repository，选中本仓库或其 fork。
+#      每次 git push 自动执行 `npx wrangler deploy`，无需复制代码。个人部署值二选一：
+#        A1（推荐，零改动）→ 本文件保持占位符不动；导入时 Build command 填 `node scripts/render-config.mjs`，
+#           并在 Workers Builds 的 Build variables 里设置 KV_NAMESPACE_ID、ADMIN_CHAT_ID（以及想覆盖的任意 [vars] 键）。
+#           这样 fork 里不用改任何受跟踪文件，上游更新点 Sync fork 即可，不会有合并冲突。
+#        A2 → 直接把下面的 KV id 和 ADMIN_CHAT_ID 改成自己的值再提交（上游改到同几行时需手动合并）。
+#   B. 本地 CLI：见 README 3.2。可以改本文件，也可以 `CONFIG_OUT=wrangler.local.toml node scripts/render-config.mjs`
+#      渲染一份不进 git 的配置，再 `wrangler deploy --config wrangler.local.toml`。
+# BOT_TOKEN / WEBHOOK_SECRET 不要写进本文件：在 Worker 的 Settings → Variables and Secrets 加为 Secret（或 wrangler secret put）。
+# 注意：构建时本文件里的 [vars] 会覆盖面板里的明文变量；Secret 不受影响。
 [[kv_namespaces]]
 binding = "STATE"
 id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

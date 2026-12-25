@@ -132,47 +132,75 @@ Three routes, all producing the same Worker:
 
 | Route | Local tooling | Updates | Best for |
 |---|---|---|---|
-| **3.1 Dashboard + GitHub repo** | none | automatic on `git push`, or edit on GitHub | recommended, no copy-paste |
-| 3.2 Wrangler CLI | Node 18+ | `wrangler deploy` locally | CLI users, local testing |
+| **3.1 Dashboard + GitHub repo** | none | automatic on `git push`; forks just click **Sync fork** (no file edits) | recommended, no copy-paste |
+| 3.2 Wrangler CLI | Node 18+ | `git pull` + `wrangler deploy --config wrangler.local.toml` | CLI users, local testing |
 | 3.3 Dashboard, paste code | none | re-paste manually each time | those who prefer not to link the repo |
 
 #### 3.1 Connect the GitHub repo in the dashboard (recommended, auto-deploy)
 
 Cloudflare pulls `worker.js` and `wrangler.toml` straight from the repository, so **no code needs to be copied**, and every later commit redeploys automatically.
 
+There are two ways to supply your personal deployment values (KV namespace id, your uid) — pick one:
+
+| Approach | When upstream updates | Best for |
+|---|---|---|
+| **Option 1 · inject at build time (recommended)**: keep `wrangler.toml` in the repo untouched, put values in Workers Builds **Build variables** | just click **Sync fork** in your fork; never conflicts | deploying your own instance while following upstream |
+| **Option 2 · edit `wrangler.toml`**: commit your values into the repo | resolve a small merge once if upstream touches the same lines | you own the repo, or will not follow upstream |
+
+**Option 1 (zero edits)**
+
 1. **Create a KV namespace**  
    **Storage & Databases → KV** (labelled *Workers KV* in some layouts) → **Create instance**, any name such as `tg-feedback-bot-state`. Copy its **Namespace ID** (a 32-character hex string, not the name).
-2. **Fill in `wrangler.toml` on GitHub**  
-   Open `wrangler.toml` in the repo → edit → commit (or change it locally and push):
+2. **Import the repository**  
+   Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → authorize GitHub and pick `crayonxiaoxin/tg-feedback-bot` (or your fork).  
+   - **Root directory**: leave empty (the repo root is the project root); set it if you keep the project in a subdirectory.
+   - **Build command**: set to `node scripts/render-config.mjs` (shipped in the repo, no extra dependencies). **Deploy command**: keep the default `npx wrangler deploy`; non-production branches keep `npx wrangler versions upload`.
+   - The Worker name comes from `name = "tg-feedback-bot"` in `wrangler.toml`. If a Worker with that name already exists in the account (e.g. from an earlier manual deploy), rename or delete it first, otherwise the import conflicts.
+3. **Add Build variables**  
+   If the first build stops because `KV_NAMESPACE_ID` is missing (it prints an explicit message), that is expected. Open the Worker → **Settings → Build → Build variables and secrets** and add:
+
+   | Name | Value |
+   |---|---|
+   | `KV_NAMESPACE_ID` | the Namespace ID from step 1 |
+   | `ADMIN_CHAT_ID` | Mode A: your numeric uid; Mode B: the private group `-100…` id |
+
+   Then click **Retry deployment** under **Deployments** (or push a commit). At build time the script substitutes the placeholder id and empty values in `wrangler.toml`, then hands over to `npx wrangler deploy`.
+   - Any other `[vars]` key (`LINK_POLICY`, `KEYWORDS_LOCAL`, `RATE_LIMIT`, `VERIFY`, …) can be overridden the same way with a Build variable of the same name; unset ones keep the defaults in the file.
+   - Build variables exist only during the build; the runtime variables that end up on the Worker come from the rendered `wrangler.toml` and can be checked under **Settings → Variables and Secrets** after deploying.
+4. **Add the two secrets**  
+   **Settings → Variables and Secrets → Add**: `BOT_TOKEN` and `WEBHOOK_SECRET`, both of type **Secret**. Save, then click **Deploy** (or push a commit). Do not add or edit plain-text variables in the dashboard afterwards — the next build overwrites them from `wrangler.toml`.
+5. **Register the webhook**: see step 4 below.
+
+When upstream changes: open your fork on GitHub and click **Sync fork → Update branch** (or `git merge upstream/main` locally). The fork has no modifications to tracked files, so nothing conflicts, and the resulting push triggers a redeploy automatically.
+
+<details>
+<summary><b>Option 2: commit personal values into <code>wrangler.toml</code></b></summary>
+
+1. Create the KV namespace as above and copy its Namespace ID.
+2. Edit `wrangler.toml` in the repo and commit (or edit it on GitHub):
 
    ```toml
    [[kv_namespaces]]
    binding = "STATE"
-   id = "paste the Namespace ID from step 1"
+   id = "paste the Namespace ID here"
 
    [vars]
    ADMIN_CHAT_ID = "123456789"   # Mode A: your uid; Mode B: the -100… group id
    ```
 
    Adjust other `[vars]` as needed; anything omitted uses the code defaults. **Never put `BOT_TOKEN` or `WEBHOOK_SECRET` in this file.**  
-   (Neither the KV namespace id nor `ADMIN_CHAT_ID` is a credential, so committing them is safe. If you would rather not publish your uid, delete the `ADMIN_CHAT_ID` line from `[vars]` and add it in the dashboard as a Secret/Text instead — the same name cannot exist in both places.)
-3. **Import the repository**  
-   Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → authorize GitHub and pick a repository **you own** (when self-hosting from someone else's copy, fork it first, since step 2 requires committing your own config).  
-   - **Root directory**: leave empty (the repo root is the project root); set it if you keep the project in a subdirectory.
-   - **Build command**: leave empty (no build step). **Deploy command**: keep the default `npx wrangler deploy`; non-production branches keep `npx wrangler versions upload`.
-   - The Worker name comes from `name = "tg-feedback-bot"` in `wrangler.toml`. If a Worker with that name already exists in the account (e.g. from an earlier manual deploy), rename or delete it first, otherwise the import conflicts.
-4. **Add the two secrets**  
-   After the first build, open the Worker → **Settings → Variables and Secrets** → add `BOT_TOKEN` and `WEBHOOK_SECRET`, both of type **Secret**. Save, then click **Deploy** (or just push a commit) to apply them.
-5. **Register the webhook**: see step 4 below.
+   (Neither the KV namespace id nor `ADMIN_CHAT_ID` is a credential, so committing them is safe. If you would rather not publish your uid, delete the `ADMIN_CHAT_ID` line from `[vars]` and add it in the dashboard as a Text variable instead — the same name cannot exist in both places.)
+3. **Import the repository** with **Build command** left empty and **Deploy command** at its default; handle the Worker name conflict as in Option 1.
+4. Add the two secrets as in step 4 of Option 1, then register the webhook (step 5).
 
-Every later `git push` to `main` deploys automatically; changing filter rules, wordlists or `[vars]` only needs a commit. Pushes to other branches go through the non-production flow and never touch production.
+</details>
 
 > **Why not "import the repo → bind KV in the dashboard → add variables → redeploy"?**  
-> That is the usual order for a purely dashboard-created Worker, and it applies to 3.3. Once a Git repo is connected, though, the build runs `npx wrangler deploy`, which treats `wrangler.toml` in the repo as the source of truth:
-> - the KV binding in the repo currently holds a placeholder id, so the very first build fails on an invalid id;
+> That is the usual order for a purely dashboard-created Worker, and it applies to 3.3. Once a Git repo is connected, though, the build runs `npx wrangler deploy`, which treats the `wrangler.toml` in the build directory as the source of truth:
+> - the KV binding in the repo holds a placeholder id, so the very first build fails on an invalid id;
 > - even if you bind KV, add variables and click Deploy in the dashboard to get it running, the next `git push` build lets wrangler overwrite those **plain-text variables**, and a KV binding added only in the dashboard is not kept either (**Secrets are untouched** and persist).
 >
-> So on the Git route, put the KV id and plain-text variables into `wrangler.toml` before importing, and keep only `BOT_TOKEN` and `WEBHOOK_SECRET` as dashboard Secrets. If you prefer the click-through order, use 3.3 (no repo link): create KV → create Worker and paste code → bind KV → add variables and secrets → Deploy.
+> So on the Git route, either inject the values at build time via Option 1's Build variables, or write them into the file as in Option 2. If you prefer the click-through order, use 3.3 (no repo link): create KV → create Worker and paste code → bind KV → add variables and secrets → Deploy.
 
 #### 3.2 With the Wrangler CLI
 
@@ -183,16 +211,27 @@ cd tg-feedback-bot
 npm install -g wrangler        # or prefix every command with npx
 wrangler login
 
-# create KV, then paste the returned id into wrangler.toml [[kv_namespaces]]
+# create KV, note the returned Namespace ID
 wrangler kv namespace create STATE
 
-# set ADMIN_CHAT_ID in wrangler.toml to the value from step 2 (your uid or the group id)
+# render a local config that stays out of git (wrangler.local.toml is gitignored)
+KV_NAMESPACE_ID="returned id" ADMIN_CHAT_ID="your uid or group id" \
+  CONFIG_OUT=wrangler.local.toml node scripts/render-config.mjs
 
 wrangler secret put BOT_TOKEN
 wrangler secret put WEBHOOK_SECRET     # e.g. openssl rand -hex 24
 
-wrangler deploy
+wrangler deploy --config wrangler.local.toml
 ```
+
+Later updates are just:
+
+```bash
+git pull --ff-only && wrangler deploy --config wrangler.local.toml
+```
+
+The working tree stays clean, so there are never merge conflicts. To change `[vars]`, re-render with different environment variables or edit `wrangler.local.toml` directly (it is not tracked).  
+You can also skip the script and put the id and `ADMIN_CHAT_ID` straight into the repo's `wrangler.toml` and run `wrangler deploy` — fine if you do not plan to `git pull` again.
 
 #### 3.3 With the dashboard, pasting the code (no CLI, no repo link)
 
@@ -260,7 +299,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook?drop_pending_upd
 
 ## Configuration
 
-Variables live in `wrangler.toml` under `[vars]` (read by both 3.1 and 3.2); secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`) go in `wrangler secret` or dashboard Secrets. A manual dashboard paste deployment (3.3) does not read `wrangler.toml`: add variables under **Settings → Variables and Secrets** instead; anything you omit falls back to the defaults below.
+Variables live in `wrangler.toml` under `[vars]` (read by both 3.1 and 3.2). With the Git route, prefer leaving the tracked file alone and overriding via same-named **Build variables** in Workers Builds (`scripts/render-config.mjs` writes them in at build time); with the local CLI, render an untracked `wrangler.local.toml` via `CONFIG_OUT`. Secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`) go in `wrangler secret` or dashboard Secrets. A manual dashboard paste deployment (3.3) does not read `wrangler.toml`: add variables under **Settings → Variables and Secrets** instead; anything you omit falls back to the defaults below.
 
 | Variable | Default | Description |
 |---|---|---|
