@@ -106,7 +106,7 @@ flowchart TD
 
 ## 快速开始
 
-前置条件：一个 Cloudflare 账号、一个 Telegram bot。走 3.1（Git 仓库自动部署）或 3.3（面板粘贴代码）**全程在浏览器完成，本地不需要 Node.js**；只有 3.2 的 Wrangler CLI 路线或本地跑测试才需要 [`Node.js 18+`](https://nodejs.org/)（3.1 构建时的 `node scripts/render-config.mjs` 由 Cloudflare 构建环境执行）。
+前置条件：一个 Cloudflare 账号、一个 Telegram bot。按 3.1 部署全程在浏览器完成，不需要本地安装 Node.js（3.2 的 CLI 路线和本地跑测试才需要 [`Node.js 18+`](https://nodejs.org/)）。
 
 `ADMIN_CHAT_ID` 决定你把"管理端"放在哪里。两种模式共用同一份 Worker 代码，只在配置和日常操作方式上不同，按需要二选一即可：
 
@@ -149,135 +149,49 @@ flowchart TD
 
 ### 3. 部署 Worker
 
-三条路线任选其一，部署出来的 Worker 功能完全一样：
+两条路线任选其一：
 
 | 路线 | 本地要装东西 | 后续更新 | 适合 |
 |---|---|---|---|
-| **3.1 Dashboard 连接 GitHub 仓库** | 不需要 | `git push` 自动部署；Fork 里点 **Sync fork** 即可，不用改文件 | 推荐，免复制粘贴 |
-| 3.2 Wrangler CLI | 需要 Node 18+ | `git pull` + `wrangler deploy --config wrangler.local.toml` | 习惯命令行、想本地调试 |
-| 3.3 Dashboard 粘贴代码 | 不需要 | 每次手动重新粘贴 | 不想把仓库连到 Cloudflare |
+| **3.1 Dashboard 连接 GitHub 仓库** | 不需要 | `git push` 自动部署 | 推荐，全程在浏览器完成 |
+| 3.2 Wrangler CLI | 需要 Node 18+ | 本地 `wrangler deploy` | 习惯命令行、想本地调试 |
 
-#### 3.1 用 Dashboard 连接 GitHub 仓库（推荐，自动部署）
+#### 3.1 用 Dashboard 连接 GitHub 仓库（推荐）
 
-Cloudflare 会直接拉取仓库里的 `worker.js` 和 `wrangler.toml` 来构建，所以**不用复制代码**，之后每次提交都会自动重新部署。
-
-个人部署值（KV namespace id、你的 uid）有两种放法，任选其一：
-
-| 放法 | 上游更新时 | 适合 |
-|---|---|---|
-| **方式 1 · 构建时注入（推荐）**：仓库里的 `wrangler.toml` 保持原样，值放在 Workers Builds 的 **Build variables** | Fork 里点 **Sync fork** 即可，永不冲突 | 部署自己的实例，又想跟上游更新 |
-| **方式 2 · 直接改 `wrangler.toml`**：把值提交进仓库 | 上游改到同几行时手动合并一次 | 自己就是仓库作者，或不再跟上游 |
-
-**方式 1（零改动）**
-
-1. **创建 KV 命名空间**  
-   Dashboard 左侧 **Storage & Databases → KV**（部分界面写作 *Workers KV*）→ **Create instance**，名称随意，例如 `tg-feedback-bot-state`。创建成功后复制它的 **Namespace ID**（32 位十六进制字符，不是名称）。
-2. **导入仓库**  
-   Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → 授权 GitHub，选择 `crayonxiaoxin/tg-feedback-bot`（或你的 fork）。  
-   - **Root directory** 留空（本仓库根目录就是项目根）；若你把项目放在子目录，就填该子目录。
-   - **Build command** 填 `node scripts/render-config.mjs`（仓库已自带，无额外依赖）；**Deploy command** 保持默认 `npx wrangler deploy`，非生产分支保持 `npx wrangler versions upload`。
-   - Worker 名称取自 `wrangler.toml` 的 `name = "tg-feedback-bot"`。如果账号里已经有一个同名 Worker（例如之前手工建过），先改名或删掉，否则会冲突。
-3. **添加 Build variables**  
-   若首次构建因缺少 `KV_NAMESPACE_ID` 而退出并打印提示，属预期。进入该 Worker → **Settings → Build → Build variables and secrets**，添加：
-
-   | 名称 | 值 |
-   |---|---|
-   | `KV_NAMESPACE_ID` | 第 1 步的 Namespace ID |
-   | `ADMIN_CHAT_ID` | 方式 A 填你的数字 uid；方式 B 填私有群 `-100…` id |
-
-   然后到 **Deployments** 点 **Retry deployment**（或推一次提交）。构建时脚本会用它们替换 `wrangler.toml` 里的占位 id 和空值，再交给 `npx wrangler deploy`。
-   - 其它 `[vars]` 键（`LINK_POLICY`、`KEYWORDS_LOCAL`、`RATE_LIMIT`、`VERIFY`…）同样可加为同名 Build variable 覆盖，未设置的沿用文件里的默认值。
-   - Build variables 只在构建阶段可见；最终写进 Worker 的运行时变量以构建生成的 `wrangler.toml` 为准，部署后可在 **Settings → Variables and Secrets** 里核对。
-4. **添加两个 Secret**  
-   **Settings → Variables and Secrets → Add**：`BOT_TOKEN`、`WEBHOOK_SECRET`，类型都选 **Secret**。保存后按提示 **Deploy**（或推一次提交）生效。之后不要在面板里另加或改明文变量，下一次构建会用 `wrangler.toml` 覆盖掉。
-5. **绑定 Webhook**：见下面第 4 步。
-
-以后上游更新：在 GitHub 仓库页点 **Sync fork → Update branch**（或本地 `git merge upstream/main`），Fork 里没有任何对受跟踪文件的修改，不会冲突；同步产生的推送会自动触发重新部署。
-
-<details>
-<summary><b>方式 2：直接把个人值提交进 <code>wrangler.toml</code></b></summary>
-
-1. 先创建 KV 拿到 Namespace ID。
-2. 编辑仓库里的 `wrangler.toml` 并提交（或直接在 GitHub 网页编辑）：
-
-   ```toml
-   [[kv_namespaces]]
-   binding = "STATE"
-   id = "把 Namespace ID 粘到这里"
-
-   [vars]
-   ADMIN_CHAT_ID = "123456789"   # 方式 A 填你的 uid；方式 B 填 -100… 群 id
-   ```
-
-   其余 `[vars]` 按需修改，不写就是代码默认值。**不要把 `BOT_TOKEN`、`WEBHOOK_SECRET` 写进这个文件。**  
-   （KV namespace id 和 `ADMIN_CHAT_ID` 都不是凭据，提交到公开仓库没有安全风险；介意公开自己的 uid 的话，可以把 `ADMIN_CHAT_ID` 那行从 `[vars]` 删掉，改为在面板里以 Text 类型添加，同名不能同时存在于两边。）
-3. **导入仓库**时 **Build command 留空**，**Deploy command** 保持默认；Worker 名称冲突处理同方式 1。
-4. 同方式 1 的第 4 步加两个 Secret，第 5 步绑 Webhook。
-
-</details>
-
-> **为什么不是「先导入仓库 → 再在面板绑 KV → 加变量 → 重新部署」？**  
-> 那是纯面板建 Worker 的常规顺序，对 3.3 成立；但连了 Git 仓库后，构建时执行的 `npx wrangler deploy` 以构建目录里的 `wrangler.toml` 为准：
-> - 仓库里的 KV 绑定是占位 id，第一次构建就会因 id 无效而失败；
-> - 就算你先在面板绑好 KV、加好变量并点 Deploy 跑通，下一次 `git push` 构建时，wrangler 会用 `wrangler.toml` 覆盖面板里的**明文变量**，面板里单独添加的 KV 绑定也不会保留（**Secret 不受影响**，会一直保留）。
->
-> 所以 Git 路线要么用方式 1 的 Build variables 在构建时把值注入 `wrangler.toml`，要么用方式 2 直接写进文件；如果你更喜欢「面板里点点点」的顺序，直接看 3.3（不连仓库）：建 KV → 建 Worker 并粘贴代码 → 绑定 KV → 加变量与 Secret → Deploy。
-
-#### 3.2 用 Wrangler CLI
-
-```bash
-git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
-cd tg-feedback-bot
-
-npm install -g wrangler        # 或者全程使用 npx wrangler
-wrangler login
-
-# 创建 KV，记下返回的 Namespace ID
-wrangler kv namespace create STATE
-
-# 渲染一份不进 git 的本地配置（wrangler.local.toml 已在 .gitignore 中）
-KV_NAMESPACE_ID="返回的 id" ADMIN_CHAT_ID="你的 uid 或群 id" \
-  CONFIG_OUT=wrangler.local.toml node scripts/render-config.mjs
-
-wrangler secret put BOT_TOKEN
-wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
-
-wrangler deploy --config wrangler.local.toml
-```
-
-以后更新只需：
-
-```bash
-git pull --ff-only && wrangler deploy --config wrangler.local.toml
-```
-
-工作区始终干净，不会出现合并冲突；要调 `[vars]` 就改渲染命令里的环境变量重新渲染，或直接改 `wrangler.local.toml`（它不进 git）。  
-也可以不用渲染脚本，直接把 id 和 `ADMIN_CHAT_ID` 改进仓库的 `wrangler.toml` 再 `wrangler deploy`——适合不打算再 `git pull` 的情况。
-
-#### 3.3 用 Dashboard 粘贴代码（无需命令行、不连仓库）
-
-全程在浏览器里完成。注意 Dashboard 部署**不会读取仓库里的 `wrangler.toml`**：KV 绑定、变量和 Secret 都在面板里单独配置；除必填项外的变量不配就使用代码默认值。
-
-1. **创建 KV 命名空间**  
-   左侧 **Storage & Databases → KV**（部分界面写作 *Workers KV*）→ **Create instance**，名称随意，例如 `tg-feedback-bot-state`。稍后在第 3 步绑定为 `STATE`。
-2. **创建 Worker 并粘贴代码**  
-   **Workers & Pages** → **Create application** → **Start with Hello World!** → *Get started* → 起名（例如 `tg-feedback-bot`）→ **Deploy**。  
-   部署完成后点 **Edit code** 打开在线编辑器（部分界面会自动进入编辑器），**全选删除模板代码**，粘贴 `worker.js` 的完整内容（从 GitHub 的 **Raw** 按钮复制，别复制成 Markdown 页面），再点 **Deploy**。
-3. **绑定 KV**  
-   进入该 Worker → **Settings → Bindings → Add → KV namespace**。**Variable name** 必须填 `STATE`（区分大小写），**KV namespace** 选第 1 步创建的那个。保存后点 **Deploy** 让改动生效。
-4. **添加变量与 Secret**  
-   **Settings → Variables and Secrets → Add**，逐项添加：
+1. **导入仓库并部署**  
+   Dashboard → **Workers & Pages** → **Create application** → **Import a repository** → 选择 `crayonxiaoxin/tg-feedback-bot`（或你的 fork）。**Build command** 留空，**Deploy command** 保持默认 `npx wrangler deploy`，点 **Deploy**。  
+   `wrangler.toml` 里只声明了 KV 绑定名 `STATE`，没写 id，Wrangler 会在首次部署时**自动创建并绑定**这个 KV 命名空间，之后每次部署一直复用——不需要手工建 KV。  
+   > Worker 名称取自 `wrangler.toml` 的 `name = "tg-feedback-bot"`；账号里已有同名 Worker 的话，先改名或删掉再导入。
+2. **添加变量和 Secret**  
+   部署完成后进入该 Worker → **Settings → Variables and Secrets → Add**：
 
    | 名称 | 类型 | 值 |
    |---|---|---|
    | `ADMIN_CHAT_ID` | Text | 第 2 步拿到的值（你自己的 uid，或私有群 `-100…` id） |
    | `BOT_TOKEN` | Secret | BotFather 给的 token |
-   | `WEBHOOK_SECRET` | Secret | 自己生成一段随机串（密码管理器生成即可，后面绑定 Webhook 要填同一个值） |
+   | `WEBHOOK_SECRET` | Secret | 自己生成一段随机串（后面绑定 Webhook 要填同一个值） |
 
-   其余变量（`BLOCK_FORWARD`、`LINK_POLICY`、`VERIFY` 等）按需添加为 Text，不添加即用默认值。全部改完后同样点 **Deploy**。
-5. **绑定 Webhook**：按下面第 4 步操作（没有命令行时可用其中的浏览器方式）。
+   其余可选变量（`BLOCK_FORWARD`、`LINK_POLICY`、`VERIFY` 等，见[配置项](#配置项)）按需添加为 Text。保存后按提示 **Deploy** 生效。
+3. **绑定 Webhook**：见下面第 4 步。
 
-> **后续怎么更新**：这条路线不和仓库关联，仓库更新后需要重新粘贴 `worker.js` 并 **Deploy**；每次改动绑定、变量或 Secret 也都要再点一次 **Deploy** 才会生效。想省掉这些步骤就改用 3.1。
+之后每次 `git push` 都会自动重新部署。`wrangler.toml` 里设了 `keep_vars = true`，自动部署不会覆盖面板里的变量；Secret 本来就不受部署影响。Fork 里不需要改任何文件，上游更新时点 **Sync fork → Update branch** 即可，不会冲突。  
+如果自动创建 KV 失败（少见），到 **Storage & Databases → KV** 手动建一个，把它的 Namespace ID 填进 `wrangler.toml` 的 `[[kv_namespaces]]`（`id = "..."`）再提交即可。
+
+#### 3.2 用 Wrangler CLI（可选）
+
+```bash
+git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
+cd tg-feedback-bot
+
+npx wrangler login
+npx wrangler deploy            # 自动创建并绑定 STATE 的 KV（id 会写回本地 wrangler.toml）
+
+npx wrangler secret put ADMIN_CHAT_ID
+npx wrangler secret put BOT_TOKEN
+npx wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
+```
+
+然后绑定 Webhook（第 4 步）。本地调试用 `npx wrangler dev`；不想装 Node 就直接走 3.1。
 
 ### 4. 绑定 Webhook
 
@@ -331,7 +245,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 
 ## 配置项
 
-所有变量都可以写在 `wrangler.toml` 的 `[vars]` 中（3.1 Git 集成与 3.2 CLI 都会读取它）。连 GitHub 仓库部署时，推荐不改仓库里的文件，而是在 Workers Builds 的 **Build variables** 里用同名环境变量覆盖（`scripts/render-config.mjs` 会在构建时写进去）；本地 CLI 则用 `CONFIG_OUT` 渲染一份不进 git 的 `wrangler.local.toml`。敏感变量（`BOT_TOKEN`、`WEBHOOK_SECRET`）用 `wrangler secret put` 或面板里的 Secret 管理。用 Dashboard 手工粘贴部署（3.3）时不读取 `wrangler.toml`，变量直接在 **Settings → Variables and Secrets** 里添加，未添加的项使用下表默认值。
+所有变量都在 Worker 的 **Settings → Variables and Secrets** 里设置（CLI 用户也可以用 `npx wrangler secret put <名称>`）；`wrangler.toml` 里不写个人配置。`BOT_TOKEN`、`WEBHOOK_SECRET` 选 **Secret** 类型，其余选 **Text**；下表没填的项使用代码里的默认值。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -354,44 +268,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `DUP_THRESHOLD` | `3` | 同一段文案被多少不同用户发送后转待审；`0` 关闭 |
 | `MEDIA_BLOCK` | 空 | 禁止的媒体类型，逗号分隔：`photo,video,animation,document,audio,voice,video_note,sticker` |
 
-<details>
-<summary>方式 A（私聊）的最小可用配置</summary>
-
-```toml
-[vars]
-ADMIN_CHAT_ID = "123456789"   # 你自己的 uid，来自 @userinfobot
-BLOCK_FORWARD = "drop"
-LINK_POLICY = "review"
-BLOCK_VIA_BOT = "1"
-VERIFY = "on"
-MEDIA_BLOCK = "sticker"
-
-# 其余保持默认；私聊模式不需要 TOPICS / ADMIN_IDS / MEDIA_BLOCK 以外的项
-```
-
-```bash
-wrangler secret put BOT_TOKEN
-wrangler secret put WEBHOOK_SECRET
-```
-
-</details>
-
-<details>
-<summary>方式 B（私有群 + 话题）的最小可用配置</summary>
-
-```toml
-[vars]
-ADMIN_CHAT_ID = "-1001234567890"
-ADMIN_IDS = "123456789"       # 只有你能操作；留空则群内所有人可操作
-TOPICS = "auto"
-BLOCK_FORWARD = "drop"
-LINK_POLICY = "review"
-BLOCK_VIA_BOT = "1"
-VERIFY = "on"
-MEDIA_BLOCK = "sticker"
-```
-
-</details>
+最小可用配置：方式 A 只填 `ADMIN_CHAT_ID`、`BOT_TOKEN`、`WEBHOOK_SECRET` 三项即可，其余全部用默认值；方式 B 再加上 `ADMIN_IDS`（限制谁能操作，可选）。想收紧风控就按上表加，例如 `MEDIA_BLOCK = sticker` 禁止贴纸。
 
 ## 管理员命令
 
@@ -468,9 +345,7 @@ npm test
 ```text
 .
 ├── worker.js            # 全部运行逻辑（单文件 Worker）
-├── wrangler.toml        # Workers 配置、KV 绑定与变量说明
-├── scripts/
-│   └── render-config.mjs # 从环境变量渲染部署配置（构建时注入个人值，仓库零改动）
+├── wrangler.toml        # Workers 配置（KV 自动创建、keep_vars）
 ├── tests/
 │   ├── run.mjs          # 规则单元测试
 │   └── smoke.mjs        # 端到端冒烟测试
@@ -503,9 +378,9 @@ npm test
 </details>
 
 <details>
-<summary><b>Dashboard 部署：改了变量 / 重新粘贴了代码，但行为没变化</b></summary>
+<summary><b>在面板里加了变量或 Secret，但没生效 / 报 <code>missing env: need STATE KV, BOT_TOKEN, ADMIN_CHAT_ID</code></b></summary>
 
-Dashboard 里的改动（在线编辑器里的代码、**Settings** 里的 KV 绑定与变量/Secret）都需要点击 **Deploy** 才会生成新版本；只保存不点 Deploy 是不生效的。另外确认粘进去的是完整的 `worker.js`（不是 GitHub 的 HTML 页面），且 KV 绑定的 **Variable name** 是 `STATE`。
+在 **Settings → Variables and Secrets** 里添加或修改后，按提示点 **Deploy** 才会生成新版本；之后 `git push` 的自动部署不会覆盖它们（`wrangler.toml` 里设了 `keep_vars = true`，Secret 本身也不受部署影响）。如果仍提示缺 `STATE`，到 **Settings → Bindings** 确认有一个名为 `STATE` 的 KV 绑定：正常情况下首次部署时 Wrangler 会自动创建并绑定；没有的话手动建一个 KV 并把它的 id 填进 `wrangler.toml` 的 `[[kv_namespaces]]`。
 </details>
 
 <details>

@@ -24,7 +24,7 @@ npm test          # 20 条规则单测 + 17 步端到端冒烟
 
 - 提交信息使用 `type: subject` 形式，例如 `feat: add keyword regex support`、`fix: prevent duplicate topic on concurrent start`、`docs: ...`。
 - 一个 PR 只做一件事，说明动机与测试方式；涉及行为变更时附上 `npm test` 输出。
-- 新增配置项请在 `wrangler.toml` 的 `[vars]`、README 配置表和代码里的 `loadCfg()` 三处保持一致。
+- 新增配置项请在 README 配置表和代码里的 `loadCfg()` 两处保持一致（所有配置都通过 Dashboard 变量或 `wrangler secret` 提供，不写进 `wrangler.toml`）。
 
 ## 报告问题
 

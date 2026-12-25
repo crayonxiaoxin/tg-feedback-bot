@@ -5,7 +5,6 @@ node_modules/
 .wrangler/
 .dev.vars
 .dev.vars.*
-wrangler.local.toml
 
 # editor / OS noise
 .DS_Store
