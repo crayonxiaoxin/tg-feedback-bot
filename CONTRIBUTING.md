@@ -1,0 +1,40 @@
+# Contributing
+
+感谢愿意改进 `tg-feedback-bot`。这个项目刻意保持"单文件 Worker + 零运行时依赖"，提交前请先确认下面几点。
+
+## 开发流程
+
+```bash
+git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
+cd tg-feedback-bot
+npm test          # 20 条规则单测 + 17 步端到端冒烟
+```
+
+修改完规则、词表或判定顺序，请先跑测试；新增规则时同时补充用例。
+
+## 设计约束
+
+1. **保持 `worker.js` 单文件**：不引入运行时 npm 依赖，不拆模块。测试直接 `import` `worker.js` 导出的纯函数（`inspect`、`normalize`、`isForwarded`、`mediaKind`、`textOf`、`makeQuestion`）。
+2. **`inspect()` 保持纯函数**：只依赖入参 `msg` 与 `cfg`，不做 KV 读写、不发网络请求。需要状态的检查（频率、验证、重复文案）放在调用方。
+3. **新增拦截要能解释**：每个 `drop` / `review` 必须给出稳定的 `reason` 字符串，`/stats` 依赖它统计拦截分布。新增层级时同步更新 README 的风控层级表。
+4. **默认动作偏保守**：会造成误杀的新规则默认设为 `review`（可人工放行），而不是无条件 `drop`。
+5. **不写入敏感内容**：KV 与日志中不保存消息正文、token 或用户隐私字段。
+
+## 提交规范
+
+- 提交信息使用 `type: subject` 形式，例如 `feat: add keyword regex support`、`fix: prevent duplicate topic on concurrent start`、`docs: ...`。
+- 一个 PR 只做一件事，说明动机与测试方式；涉及行为变更时附上 `npm test` 输出。
+- 新增配置项请在 `wrangler.toml` 的 `[vars]`、README 配置表和代码里的 `loadCfg()` 三处保持一致。
+
+## 报告问题
+
+请附上以下信息（**不要包含 BOT_TOKEN 或用户真实隐私**）：
+
+- 期望行为与实际行为；
+- 脱敏后的消息样例（例如"带隐藏来源的转发消息"或"含零宽字符的关键词文案"）；
+- 相关的 `wrangler tail` 日志片段；
+- 相关的环境变量取值（token 除外）。
+
+## 许可
+
+提交 PR 即表示同意以 [MIT License](LICENSE) 授权你的贡献。

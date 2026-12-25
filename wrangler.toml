@@ -1,0 +1,52 @@
+name = "tg-feedback-bot"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+
+# 1) 先创建 KV：wrangler kv namespace create STATE
+# 2) 把返回的 id 填到下面
+[[kv_namespaces]]
+binding = "STATE"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+# 管理员收件箱：推荐一个私有群（建议开启话题）。私聊也可以，但那个私聊就只能当管理员端。
+# 可以用 `wrangler secret put ADMIN_CHAT_ID`，也可以直接写在这里
+ADMIN_CHAT_ID = ""
+
+# 可选：允许操作的管理员 Telegram uid，逗号分隔；留空 = 管理群内所有人视为管理员
+ADMIN_IDS = ""
+
+# 话题模式: auto | on | off
+TOPICS = "auto"
+
+# 转发消息: drop | review | off
+BLOCK_FORWARD = "drop"
+# 通过其它 bot（内联/第三方 bot）发出的消息: 1 拦截 | 0 放行
+BLOCK_VIA_BOT = "1"
+# 链接/提及/手机号: review | drop | off
+LINK_POLICY = "review"
+
+# 本地关键词（逗号或换行分隔，支持 `re:正则`）
+KEYWORDS_LOCAL = ""
+# 远程词表 URL（纯文本每行一词 / JSON 数组 / {"words":[]}），每 15 分钟懒刷新一次
+BLOCKLIST_URL = ""
+
+# 每个用户每窗口最多消息数
+RATE_LIMIT = "45"
+RATE_WINDOW = "60"
+
+# 首次验证
+VERIFY = "on"
+VERIFY_TTL_DAYS = "30"
+VERIFY_MAX_FAILS = "3"
+VERIFY_LOCK_MIN = "60"
+
+# 同一段长文本被多少不同用户发送后转待审；0 = 关闭
+DUP_THRESHOLD = "3"
+
+# 禁止的媒体类型（逗号分隔）: photo,video,animation,document,audio,voice,video_note,sticker
+MEDIA_BLOCK = ""
+
+# 单独用 secret 管理：BOT_TOKEN, WEBHOOK_SECRET
+#   wrangler secret put BOT_TOKEN
+#   wrangler secret put WEBHOOK_SECRET

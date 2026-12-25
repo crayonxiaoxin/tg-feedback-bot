@@ -1,0 +1,14 @@
+# dependencies (there are none at runtime, but keep local installs out of git)
+node_modules/
+
+# Cloudflare Wrangler local state and secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
