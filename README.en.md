@@ -28,7 +28,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
 - **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
-- **Testable**: `inspect()` is a pure function; `npm test` runs 25 rule cases plus a 33-step end-to-end smoke test.
+- **Testable**: `inspect()` is a pure function; `npm test` runs 25 rule cases plus a 35-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
 
 ## Features
@@ -83,9 +83,10 @@ All rules producing `drop` are evaluated first (in table order, first hit wins);
 | 5 | Bot origin | message carries `via_bot` | `drop` | `BLOCK_VIA_BOT=1\|0` |
 | 6 | Media kinds | configured blocked kinds (`photo`, `video`, `sticker`, …) | `drop` | `MEDIA_BLOCK` |
 | 7 | Keywords | local + dynamic + remote wordlists after normalization; `re:` entries match raw text | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
-| 8 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex; domains/accounts in `LINK_ALLOW` are exempt | `review` | `LINK_POLICY=review\|drop\|off` / `LINK_ALLOW` |
-| 9 | Duplicate text | normalized text ≥ 8 chars already sent by `DUP_THRESHOLD` distinct users; the next distinct sender triggers | `review` | `DUP_THRESHOLD` (`0` disables) |
-| 10 | Pass | nothing matched | `pass` | — |
+| 8 | Burst messages | same user reaching message `BURST_LIMIT` within `BURST_WINDOW` seconds; applies even after verification; one neutral notice per burst | `drop` | `BURST_WINDOW` / `BURST_LIMIT` / `BURST_POLICY` / `BURST_NOTIFY` |
+| 9 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex; domains/accounts in `LINK_ALLOW` are exempt | `review` | `LINK_POLICY=review\|drop\|off` / `LINK_ALLOW` |
+| 10 | Duplicate text | normalized text ≥ 8 chars already sent by `DUP_THRESHOLD` distinct users; the next distinct sender triggers | `review` | `DUP_THRESHOLD` (`0` disables) |
+| 11 | Pass | nothing matched | `pass` | — |
 
 > Normalization: `NFKC` fold → strip zero-width / bidi controls → strip variation selectors → strip emoji → lowercase → remove whitespace. Tricks like `加\u200bV`, `加 V`, or `加⚡V` collapse to the same string before matching.
 
@@ -260,6 +261,7 @@ No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often
 | Send `代刷联系 @somechannel` (keyword + `@mention` together) | nothing (`kw` hard drop beats `link` review) | `拦截`, reason `kw` |
 | An unverified user sends a plain message, then answers the captcha | only the captcha first; after answering, that first message is auto-delivered | `验证引导`, reason `verify`; delivery counted as `放行` |
 | Send 46+ messages within one minute | from the 46th nothing is relayed; the user gets one `⏳ 发送太快了` | `限流`, reason `rate` |
+| Send 3+ different texts within 2 seconds (verified user) | from the 3rd onwards dropped silently on the admin side; the user gets one `⏳ 发送太快了` replying to the first dropped message | `拦截`, reason `burst` |
 | Several distinct accounts send the same ≥8-char text | after 3 distinct accounts, the 4th goes to review (repeats by the same account don't count) | `待审`, reason `dup` |
 | `/set` (no args) → tap "链接策略" → "📋 全部配置" → "链接策略" → choose `drop` → "↩ 恢复默认" and confirm | one-tap toggle or direct selection; `/config` marks overrides with `[KV]`; deletes / clears / restores all require tapping "✅ 确认" | — |
 | `/addkw` (no args) → send a new word; then repeat and tap "❌ 取消" or send `/cancel` | guided input takes effect immediately; cancel writes nothing | — |
@@ -298,6 +300,10 @@ All variables are set in the Worker under **Settings → Variables and Secrets**
 | `BLOCKLIST_URL` | empty | Remote wordlist: one word per line, a JSON array, or `{"words":[]}`; lazily refreshed every 15 min, cached 7 days, cache kept on fetch failure |
 | `RATE_LIMIT` | `45` | Max messages per user per window |
 | `RATE_WINDOW` | `60` | Window length in seconds |
+| `BURST_WINDOW` | `2` | Burst detection window in seconds |
+| `BURST_LIMIT` | `3` | Message index within the burst window that triggers detection (from the 3rd) |
+| `BURST_POLICY` | `drop` | Burst action: `drop` / `review` / `off` |
+| `BURST_NOTIFY` | `1` | Send one neutral notice to the user on `drop` (`0` for silent) |
 | `VERIFY` | `on` | First-time captcha, `off` disables |
 | `VERIFY_TTL_DAYS` | `30` | Verification validity in days |
 | `VERIFY_MAX_FAILS` | `3` | Wrong answers before lockout |
@@ -375,13 +381,14 @@ All state lives in the KV namespace bound as `STATE`:
 | `ask:{chat_id}` | Pending guided input state (command, target key, prompt message id; no message body) | 10 min |
 | `cfm:{chat_id}` | Pending destructive-action confirmation with content digest (checked on confirm) | 2 min |
 | `rl:{uid}` | Rate-limit window counter | ~2 minutes |
+| `bs:{uid}` / `bsw:{uid}` | Recent message timestamps for burst detection / one-notice dedup flag (no body stored) | 30 sec / 1 min |
 | `kw` / `kwc` | Dynamic keywords / remote wordlist cache | forever / 7 days |
 | `dup:{hash}` | Duplicate-text tracker | 1 day |
 | `st:{YYYY-MM-DD}` | Daily stats | 8 days |
 | `wh` | Fingerprint of the auto-registered webhook (origin + secret); `setWebhook` is only called when it changes | forever |
 | `cm` | Fingerprint of the auto-registered command menu (admin chat + command list); `setMyCommands` / `setChatMenuButton` only run when it changes | forever |
 
-**Quota note**: the Cloudflare KV free tier allows 1,000 writes per day. Each relayed message costs roughly 4–5 writes (rate window, stats, first nickname cache, and the non-topic message map; enabling Topics in Mode B saves one map write). That comfortably covers roughly **200–250 messages per day**. Beyond that, upgrade to the Workers paid plan (KV writes $0.50 / million) or swap `STATE` for D1 / Upstash.
+**Quota note**: the Cloudflare KV free tier allows 1,000 writes per day. Each relayed message costs roughly 5–6 writes (rate window, burst timestamps, stats, first nickname cache, and the non-topic message map; enabling Topics in Mode B saves one map write). That comfortably covers roughly **200–250 messages per day**. Beyond that, upgrade to the Workers paid plan (KV writes $0.50 / million) or swap `STATE` for D1 / Upstash.
 
 ## Local development and tests
 
@@ -392,7 +399,7 @@ npm test
 | Suite | Coverage |
 |---|---|
 | `tests/run.mjs` | 25 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, link allowlist, normalization bypasses, keywords and regex, drop-over-review precedence |
-| `tests/smoke.mjs` | 33-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha + auto-delivery → pass → relay → review → reply → ban → split stats → dynamic keywords → interactive settings → guided input → destructive-action confirmations |
+| `tests/smoke.mjs` | 35-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha + auto-delivery → pass → relay → review → reply → ban → split stats → burst detection → dynamic keywords → interactive settings → guided input → destructive-action confirmations |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.
 

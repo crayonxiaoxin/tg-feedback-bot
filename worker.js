@@ -30,6 +30,10 @@ const SETTABLE = {
   VERIFY_LOCK_MIN: { kind: 'int', min: 1, max: 1440 },
   RATE_LIMIT: { kind: 'int', min: 1, max: 1000 },
   RATE_WINDOW: { kind: 'int', min: 1, max: 3600 },
+  BURST_WINDOW: { kind: 'int', min: 1, max: 10 },
+  BURST_LIMIT: { kind: 'int', min: 2, max: 20 },
+  BURST_POLICY: { kind: 'enum', values: ['drop', 'review', 'off'] },
+  BURST_NOTIFY: { kind: 'enum', values: ['1', '0'] },
   DUP_THRESHOLD: { kind: 'int', min: 0, max: 100 },
   MEDIA_BLOCK: { kind: 'list' },
   KEYWORDS_LOCAL: { kind: 'list' },
@@ -47,6 +51,10 @@ const SETTABLE_LABEL = {
   VERIFY_LOCK_MIN: '验证锁定时长(分)',
   RATE_LIMIT: '频率上限(条)',
   RATE_WINDOW: '频率窗口(秒)',
+  BURST_WINDOW: '突发窗口(秒)',
+  BURST_LIMIT: '突发条数',
+  BURST_POLICY: '突发策略',
+  BURST_NOTIFY: '突发提示',
   DUP_THRESHOLD: '重复文案阈值',
   MEDIA_BLOCK: '拦截媒体类型',
   KEYWORDS_LOCAL: '本地词表',
@@ -65,7 +73,7 @@ const QUICK_CYCLE = {
 
 // Remaining settings, grouped for the interactive /set panel.
 const SETTING_GROUPS = [
-  { id: 'freq', label: '⏱ 验证与频率', keys: ['VERIFY_TTL_DAYS', 'VERIFY_MAX_FAILS', 'VERIFY_LOCK_MIN', 'RATE_LIMIT', 'RATE_WINDOW'] },
+  { id: 'freq', label: '⏱ 验证与频率', keys: ['VERIFY_TTL_DAYS', 'VERIFY_MAX_FAILS', 'VERIFY_LOCK_MIN', 'RATE_LIMIT', 'RATE_WINDOW', 'BURST_WINDOW', 'BURST_LIMIT', 'BURST_POLICY', 'BURST_NOTIFY'] },
   { id: 'link', label: '🔗 链接与媒体', keys: ['LINK_ALLOW', 'MEDIA_BLOCK'] },
   { id: 'list', label: '📝 词表与远程', keys: ['KEYWORDS_LOCAL', 'BLOCKLIST_URL'] },
 ];
@@ -76,6 +84,8 @@ const INT_PRESETS = {
   VERIFY_LOCK_MIN: [15, 60, 1440],
   RATE_LIMIT: [20, 45, 60, 100],
   RATE_WINDOW: [30, 60, 120],
+  BURST_WINDOW: [1, 2, 5],
+  BURST_LIMIT: [3, 5, 10],
   DUP_THRESHOLD: [0, 3, 5, 10],
 };
 
@@ -86,6 +96,7 @@ const CFG_FALLBACK = {
   BLOCK_FORWARD: 'drop', BLOCK_VIA_BOT: '1', LINK_POLICY: 'review',
   RATE_LIMIT: '45', RATE_WINDOW: '60', VERIFY: 'on',
   VERIFY_TTL_DAYS: '30', VERIFY_MAX_FAILS: '3', VERIFY_LOCK_MIN: '60',
+  BURST_WINDOW: '2', BURST_LIMIT: '3', BURST_POLICY: 'drop', BURST_NOTIFY: '1',
   DUP_THRESHOLD: '3',
 };
 
@@ -110,6 +121,10 @@ async function loadCfg(env) {
     linkPolicy: effectiveOf(o, 'LINK_POLICY').toLowerCase(), // review | drop | off
     rateLimit: intOf(effectiveOf(o, 'RATE_LIMIT'), 45),
     rateWindow: intOf(effectiveOf(o, 'RATE_WINDOW'), 60),
+    burstWindow: intOf(effectiveOf(o, 'BURST_WINDOW'), 2),
+    burstLimit: intOf(effectiveOf(o, 'BURST_LIMIT'), 3),
+    burstPolicy: effectiveOf(o, 'BURST_POLICY').toLowerCase(), // drop | review | off
+    burstNotify: effectiveOf(o, 'BURST_NOTIFY').toLowerCase() !== '0',
     verify: effectiveOf(o, 'VERIFY').toLowerCase() !== 'off',
     verifyTtlDays: intOf(effectiveOf(o, 'VERIFY_TTL_DAYS'), 30),
     verifyMaxFails: intOf(effectiveOf(o, 'VERIFY_MAX_FAILS'), 3),
@@ -431,6 +446,36 @@ async function checkRate(env, uid, cfg) {
   return { limited: false, firstWarn: false };
 }
 
+// Burst detection: several messages from the same user within a couple of seconds
+// is almost always scripted mass-messaging, even after passing the captcha.
+async function burstHit(env, uid, cfg, m) {
+  if (cfg.burstPolicy === 'off') return false;
+  const now = Date.now();
+  const win = Math.max(1, cfg.burstWindow) * 1000;
+  const key = `bs:${uid}`;
+  let d = await readJson(env, key, null);
+  if (!d || typeof d !== 'object' || !Array.isArray(d.t)) d = { t: [] };
+  d.t = d.t.filter((ts) => now - ts < win);
+  const hit = d.t.length + 1 >= cfg.burstLimit; // the arriving message is the Nth within the window
+  d.t.push(now);
+  await env.STATE.put(key, JSON.stringify(d), { expirationTtl: Math.max(30, cfg.burstWindow + 5) });
+  if (!hit) return false;
+  if (cfg.burstPolicy === 'drop' && cfg.burstNotify) {
+    const warnKey = `bsw:${uid}`;
+    if ((await env.STATE.get(warnKey)) === null) {
+      await env.STATE.put(warnKey, '1', { expirationTtl: 60 });
+      const payload = {
+        chat_id: uid,
+        text: '⏳ 发送太快了，请稍后再试。\n⏳ Slow down a bit.',
+        allow_sending_without_reply: true,
+      };
+      if (m && m.message_id) payload.reply_to_message_id = m.message_id;
+      await tg(env, 'sendMessage', payload);
+    }
+  }
+  return true;
+}
+
 async function bump(env, action, reason) {
   try {
     const key = `st:${todayCST()}`;
@@ -701,8 +746,17 @@ async function handleUserMessage(m, env) {
     return;
   }
 
-  // layer 6: duplicate text across distinct users
+  // layer 6: burst detection (same user sending several messages within seconds)
   let reason = res.action === 'review' ? res.reason : null;
+  if (await burstHit(env, uid, cfg, m)) {
+    if (cfg.burstPolicy === 'drop') {
+      await bump(env, 'drop', 'burst');
+      return;
+    }
+    reason = 'burst';
+  }
+
+  // layer 7: duplicate text across distinct users
   if (!reason && cfg.dupThreshold > 0) {
     if (await dupHit(env, uid, textOf(m), cfg.dupThreshold)) reason = 'dup';
   }

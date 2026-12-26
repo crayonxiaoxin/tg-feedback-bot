@@ -435,6 +435,8 @@ await step('non-admin settings callback is refused', async () => {
 });
 
 await step('/set with arguments, LINK_ALLOW, /config and /unset', async () => {
+  await kv.delete('bs:1001');
+  await kv.delete('bsw:1001'); // simulate a pause between messages
   await post({ message: adminMsg(211, '/set LINK_ALLOW example.com') });
   assert.equal(await kv.get('cfg:LINK_ALLOW'), 'example.com');
   calls = [];
@@ -568,7 +570,7 @@ await step('/set category, all-config, enum select and integer step panels', asy
   await post(callback('cb-all', 9001, 's|m|all', mId, Number(ADMIN_CHAT)));
   const all = calls.find((c) => c.method === 'editMessageText');
   assert.match(all.payload.text, /全部配置/);
-  assert.equal(all.payload.reply_markup.inline_keyboard.flat().filter((b) => b.callback_data.startsWith('s|d|')).length, 14);
+  assert.equal(all.payload.reply_markup.inline_keyboard.flat().filter((b) => b.callback_data.startsWith('s|d|')).length, 18);
 
   calls = [];
   await post(callback('cb-det', 9001, 's|d|LINK_POLICY', mId, Number(ADMIN_CHAT)));
@@ -696,6 +698,64 @@ await step('/unset, /delkw clear-all and manual input require confirmation', asy
   assert.match(calls.find((c) => c.method === 'answerCallbackQuery').payload.text, /not allowed/);
   await post(callback('cb-n admin2', 5555, 'x|c', 1, 5555));
   assert.match(calls.find((c) => c.method === 'answerCallbackQuery').payload.text, /not allowed/);
+});
+
+await step('burst detection drops 3+ messages in 2s with one neutral notice', async () => {
+  await kv.delete('bs:1001');
+  await kv.delete('bsw:1001');
+  await kv.delete('rl:1001');
+  await kv.delete('cfg:RATE_LIMIT'); // earlier step clamped it to 1
+  await kv.delete('bn:1001');
+  await kv.put('v:1001', String(Date.now() + 86400000));
+  await kv.delete(todayKey());
+  calls = [];
+  await post({ message: userMsg(301, '第一条') });
+  await post({ message: userMsg(302, '第二条') });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 2);
+  assert.equal(calls.filter((c) => c.method === 'sendMessage').length, 0);
+  calls = [];
+  await post({ message: userMsg(303, '第三条') });
+  await post({ message: userMsg(304, '第四条') });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 0, 'burst dropped');
+  const notices = calls.filter((c) => c.method === 'sendMessage');
+  assert.equal(notices.length, 1, 'notice sent once per burst');
+  assert.equal(notices[0].payload.chat_id, 1001, 'notice goes to the user chat');
+  assert.equal(notices[0].payload.reply_to_message_id, 303);
+  assert.match(notices[0].payload.text, /发送太快了/);
+  const st = JSON.parse(await kv.get(todayKey()));
+  assert.equal(st.x.burst, 2);
+});
+
+await step('burst policy review/off and slow messages', async () => {
+  await kv.delete('bs:1001');
+  await kv.delete('bsw:1001');
+  await post({ message: adminMsg(260, '/set BURST_POLICY review') });
+  assert.equal(await kv.get('cfg:BURST_POLICY'), 'review');
+  calls = [];
+  await post({ message: userMsg(310, '慢速一') });
+  await kv.delete('bs:1001');
+  await post({ message: userMsg(311, '慢速二') });
+  await kv.delete('bs:1001');
+  await post({ message: userMsg(312, '慢速三') });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 3, 'slow messages pass');
+  calls = [];
+  await post({ message: userMsg(313, '突发一') });
+  await post({ message: userMsg(314, '突发二') });
+  await post({ message: userMsg(315, '突发三') });
+  const review = calls.filter((c) => c.method === 'sendMessage').find((c) => /待审/.test(c.payload.text));
+  assert.ok(review, 'third message goes to review');
+  assert.match(review.payload.text, /原因: <code>burst<\/code>/);
+  const cards = calls.filter((c) => c.method === 'sendMessage');
+  assert.equal(cards.length, 2, 'third and fourth messages go to review');
+  assert.ok(cards.every((c) => /待审/.test(c.payload.text)), 'no user notice in review mode');
+  await post({ message: adminMsg(261, '/set BURST_POLICY off') });
+  await kv.delete('bs:1001');
+  calls = [];
+  await post({ message: userMsg(316, '一') });
+  await post({ message: userMsg(317, '二') });
+  await post({ message: userMsg(318, '三') });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 3, 'off disables burst');
+  await post({ message: adminMsg(262, '/set BURST_POLICY drop') });
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -7,7 +7,7 @@
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
 cd tg-feedback-bot
-npm test          # 25 条规则单测 + 33 步端到端冒烟
+npm test          # 25 条规则单测 + 35 步端到端冒烟
 ```
 
 修改完规则、词表或判定顺序，请先跑测试；新增规则时同时补充用例。
@@ -17,7 +17,7 @@ npm test          # 25 条规则单测 + 33 步端到端冒烟
 1. **保持 `worker.js` 单文件**：不引入运行时 npm 依赖，不拆模块。测试直接 `import` `worker.js` 导出的纯函数（`inspect`、`normalize`、`isForwarded`、`mediaKind`、`textOf`、`makeQuestion`）。
 2. **`inspect()` 保持纯函数**：只依赖入参 `msg` 与 `cfg`，不做 KV 读写、不发网络请求。需要状态的检查（频率、验证、重复文案）放在调用方。
 3. **新增拦截要能解释**：每个 `drop` / `review` 必须给出稳定的 `reason` 字符串，`/stats` 依赖它统计拦截分布。新增层级时同步更新 README 的风控层级表。
-4. **默认动作偏保守**：会造成误杀的新规则默认设为 `review`（可人工放行），而不是无条件 `drop`。
+4. **默认动作偏保守**：会造成误杀的新规则默认设为 `review`（可人工放行），而不是无条件 `drop`；仅当触发条件几乎不可能由真人产生（如 2 秒内连发 3 条）且提供可关闭开关与中性提示时，才允许默认 `drop`。
 5. **不写入敏感内容**：KV 与日志中不保存消息正文、token 或用户隐私字段。
 6. **管理命令三处同步**：新增或改名管理命令时，同时更新 `handleAdminCommand()`、`ADMIN_COMMANDS`（命令菜单）与 README 命令表，并在冒烟测试里覆盖。
 7. **drop 优先于 review**：`inspect()` 分两阶段，所有产出 `drop` 的规则先判，全部未命中后才判 `review`；新增软性待审规则时不得抢在硬拦截之前，并补一条优先级用例。

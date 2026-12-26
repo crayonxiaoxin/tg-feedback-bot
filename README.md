@@ -29,7 +29,7 @@
 - **不止拦截转发**：`via_bot`、链接与 `@mention`、归一化关键词、频率限制、算术验证、重复文案共六层兜底。
 - **默认极简部署**：直接用你和机器人的私聊当管理端，不需要建群、不需要关 Group Privacy、不需要开 Topics。
 - **可解释**：每条消息的处置结果都带原因码，`/stats` 直接看当日拦截分布；日志只记原因不存正文。
-- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 25 条规则用例 + 33 步端到端冒烟。
+- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 25 条规则用例 + 35 步端到端冒烟。
 - **自托管、无锁定**：单个 `worker.js`（约 880 行），只依赖 Cloudflare KV，MIT 许可。
 
 ## 目录
@@ -103,9 +103,10 @@ flowchart TD
 | 5 | 机器人来源 | 消息带 `via_bot`（经内联或第三方 bot 发送） | `drop` | `BLOCK_VIA_BOT=1\|0` |
 | 6 | 媒体 | 命中的媒体类型（`photo`、`video`、`sticker` 等） | `drop` | `MEDIA_BLOCK` |
 | 7 | 关键词 | 本地词 + 动态词 + 远程词表，归一化后匹配；`re:` 前缀按正则匹配原文 | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
-| 8 | 链接 | `url` / `text_link` / `mention` / `phone_number` 实体，或域名、`t.me`、`@username` 正则；`LINK_ALLOW` 中的域名/账号豁免 | `review` | `LINK_POLICY=review\|drop\|off` / `LINK_ALLOW` |
-| 9 | 重复文案 | 归一化后长度 ≥ 8 的文本，已有 `DUP_THRESHOLD` 个不同用户发过时，下一个不同用户发送即触发 | `review` | `DUP_THRESHOLD`（`0` 关闭） |
-| 10 | 放行 | 以上均未命中 | `pass` | — |
+| 8 | 突发消息 | 同一用户 `BURST_WINDOW` 秒内发到第 `BURST_LIMIT` 条；即使在验证有效期内也生效，同轮只给用户发一次中性提示 | `drop` | `BURST_WINDOW` / `BURST_LIMIT` / `BURST_POLICY` / `BURST_NOTIFY` |
+| 9 | 链接 | `url` / `text_link` / `mention` / `phone_number` 实体，或域名、`t.me`、`@username` 正则；`LINK_ALLOW` 中的域名/账号豁免 | `review` | `LINK_POLICY=review\|drop\|off` / `LINK_ALLOW` |
+| 10 | 重复文案 | 归一化后长度 ≥ 8 的文本，已有 `DUP_THRESHOLD` 个不同用户发过时，下一个不同用户发送即触发 | `review` | `DUP_THRESHOLD`（`0` 关闭） |
+| 11 | 放行 | 以上均未命中 | `pass` | — |
 
 > 归一化流程：`NFKC` 折叠 → 去除零宽/方向控制字符 → 去除变体选择符 → 去除 emoji → 转小写 → 去除空白。用于绕过词表的"加\u200bV""加 V""加⚡V"都会被折叠成同一串。
 
@@ -281,6 +282,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | 用户发 `代刷联系 @somechannel`（同时含关键词和 `@mention`） | 无反应（`kw` 硬拦截优先于 `link` 待审） | `拦截` 原因 `kw` |
 | 未验证用户直接发普通消息，再点对答案 | 先只有验证题；答对后这条消息自动补发到管理端（无需重发） | `验证引导` 原因 `verify`，补发计入 `放行` |
 | 1 分钟内连发 46 条以上 | 第 46 条起不再转发，用户只收到一次 `⏳ 发送太快了` | `限流` 原因 `rate` |
+| 2 秒内连发 3 条以上不同文案（已验证用户） | 第 3 条起直接丢弃，用户侧只收到一次 `⏳ 发送太快了`（回复其中第一条被丢的消息） | `拦截` 原因 `burst` |
 | 多个不同账号发同一段 ≥8 字文案 | 已有 3 个不同账号发过后，第 4 个进待审（同一人重复发不计数） | `待审` 原因 `dup` |
 | 管理端发 `/set`（无参数）→ 点「链接策略」按钮 → 点「📋 全部配置」→ 点「链接策略」→ 选 `drop` → 点「↩ 恢复默认」并确认 | 一键切换或点选即生效；`/config` 显示 `[KV]` 标记；删除 / 清空 / 恢复默认都需点「✅ 确认」才执行 | — |
 | 管理端发 `/addkw`（无参数）→ 直接发送一个新词；再发一次并点「❌ 取消」或发 `/cancel` | 引导输入直接生效，取消则不写入 | — |
@@ -322,6 +324,10 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `BLOCKLIST_URL` | 空 | 远程词表地址，支持每行一词的纯文本、JSON 数组或 `{"words":[]}`；15 分钟懒刷新，KV 缓存 7 天，拉取失败沿用缓存 |
 | `RATE_LIMIT` | `45` | 每用户每个窗口内允许的消息数 |
 | `RATE_WINDOW` | `60` | 频率窗口长度（秒） |
+| `BURST_WINDOW` | `2` | 突发检测窗口（秒） |
+| `BURST_LIMIT` | `3` | 同一用户在突发窗口内发到第几条时触发（第 3 条起） |
+| `BURST_POLICY` | `drop` | 突发处置：`drop` 丢弃 / `review` 转待审 / `off` 关闭 |
+| `BURST_NOTIFY` | `1` | `drop` 时是否给用户发一次中性提示（`0` 静默） |
 | `VERIFY` | `on` | 首次验证开关，`off` 关闭 |
 | `VERIFY_TTL_DAYS` | `30` | 验证通过后的有效期（天） |
 | `VERIFY_MAX_FAILS` | `3` | 连续答错多少次触发锁定 |
@@ -402,13 +408,14 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `ask:{chat_id}` | 引导输入的待处理状态（命令、目标键、引导消息 ID；不存正文） | 10 分钟 |
 | `cfm:{chat_id}` | 危险操作的待确认状态与内容摘要（点确认时比对，防止误删） | 2 分钟 |
 | `rl:{uid}` | 频率限制窗口计数 | 约 2 分钟 |
+| `bs:{uid}` / `bsw:{uid}` | 突发检测最近消息时间戳 / 单次提示去重标记（不存正文） | 30 秒 / 1 分钟 |
 | `kw` / `kwc` | 动态词表 / 远程词表缓存 | 永久 / 7 天 |
 | `dup:{hash}` | 重复文案去重记录 | 1 天 |
 | `st:{YYYY-MM-DD}` | 当日统计 | 8 天 |
 | `wh` | 自动登记 Webhook 的指纹（访问地址 + Secret），变化时才重新 `setWebhook` | 永久 |
 | `cm` | 自动登记命令菜单的指纹（管理员 chat + 命令列表），变化时才重新 `setMyCommands` / `setChatMenuButton` | 永久 |
 
-**配额提示**：Cloudflare KV 免费额度为每天 **1,000 次写入**。每条放行消息大约产生 4–5 次写入（频率窗口、统计、首次昵称缓存，以及非话题模式的消息映射；方式 B 开启话题后少一次映射写入），因此日均 **200–250 条消息以内**无需付费。超出后可升级 Workers 付费计划（KV 写入 $0.50 / 百万次），或将 `STATE` 替换为 D1 / Upstash 等存储。
+**配额提示**：Cloudflare KV 免费额度为每天 **1,000 次写入**。每条放行消息大约产生 5–6 次写入（频率窗口、突发检测时间戳、统计、首次昵称缓存，以及非话题模式的消息映射；方式 B 开启话题后少一次映射写入），因此日均 **200–250 条消息以内**无需付费。超出后可升级 Workers 付费计划（KV 写入 $0.50 / 百万次），或将 `STATE` 替换为 D1 / Upstash 等存储。
 
 ## 本地开发与测试
 
@@ -419,7 +426,7 @@ npm test
 | 测试 | 内容 |
 |---|---|
 | `tests/run.mjs` | 25 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、链接白名单、归一化绕过、关键词与正则、drop 优先于 review 的层级优先级 |
-| `tests/smoke.mjs` | 33 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证与补发 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计拆分 → 动态词表 → 交互式设置中心 → 引导输入 → 二次确认」完整链路 |
+| `tests/smoke.mjs` | 35 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证与补发 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计拆分 → 突发检测 → 动态词表 → 交互式设置中心 → 引导输入 → 二次确认」完整链路 |
 
 修改规则、词表或判定顺序时请先跑一遍测试。新增规则建议同时补充用例，并保持 `inspect()` 无副作用。
 
