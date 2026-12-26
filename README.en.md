@@ -26,7 +26,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
 - **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
-- **Testable**: `inspect()` is a pure function; `npm test` runs 20 rule cases plus a 20-step end-to-end smoke test.
+- **Testable**: `inspect()` is a pure function; `npm test` runs 25 rule cases plus a 25-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
 
 ## Features
@@ -42,7 +42,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 | Inbound filtering | Forwards, `via_bot`, blocked media kinds, links/mentions/phones, normalized keywords (plus `re:` regex), rate limit, captcha, duplicate text |
 | First-time captcha | Locally generated 4-choice arithmetic question; clicks under 800ms are rejected; 3 wrong answers lock for 1 hour; verification valid 30 days |
 | Keyword sources | `KEYWORDS_LOCAL` env var, dynamic `/addkw` list, remote `BLOCKLIST_URL` (lazy refresh every 15 min, KV cache 7 days) |
-| Admin commands | `/ban` `/unban` `/trust` `/reset` `/info` `/stats` `/addkw` `/delkw` `/listkw` `/id` `/help`; opening the Worker URL registers the command menu (11 admin commands for the admin chat, `/start` only for users) |
+| Admin commands | `/stats` `/ban` `/unban` `/info` `/trust` `/reset` `/addkw` `/delkw` `/listkw` `/config` `/set` `/unset` `/id` `/help`; frequent switches and keyword deletion use one-tap button panels; opening the Worker URL registers the command menu (14 admin commands for the admin chat, `/start` only for users) |
 | Security | Validates `X-Telegram-Bot-Api-Secret-Token`; admin actions limited to `ADMIN_CHAT_ID`; optional `ADMIN_IDS` allowlist |
 
 ## How it works
@@ -81,7 +81,7 @@ All rules producing `drop` are evaluated first (in table order, first hit wins);
 | 5 | Bot origin | message carries `via_bot` | `drop` | `BLOCK_VIA_BOT=1\|0` |
 | 6 | Media kinds | configured blocked kinds (`photo`, `video`, `sticker`, …) | `drop` | `MEDIA_BLOCK` |
 | 7 | Keywords | local + dynamic + remote wordlists after normalization; `re:` entries match raw text | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
-| 8 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex | `review` | `LINK_POLICY=review\|drop\|off` |
+| 8 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex; domains/accounts in `LINK_ALLOW` are exempt | `review` | `LINK_POLICY=review\|drop\|off` / `LINK_ALLOW` |
 | 9 | Duplicate text | normalized text ≥ 8 chars already sent by `DUP_THRESHOLD` distinct users; the next distinct sender triggers | `review` | `DUP_THRESHOLD` (`0` disables) |
 | 10 | Pass | nothing matched | `pass` | — |
 
@@ -183,7 +183,7 @@ After deploying and filling in the variables, open the Worker URL in a browser:
 https://tg-feedback-bot.<your-subdomain>.workers.dev
 ```
 
-- The page shows `tg-feedback-bot ok` plus a `webhook registered: https://…` line on the first visit: it called `setWebhook` with `BOT_TOKEN`, registered the current origin, used `WEBHOOK_SECRET` as `secret_token` and limited `allowed_updates` to `message` / `callback_query`. It also calls `setMyCommands` to register the command menu: 11 admin commands for the admin chat (with a commands menu button), `/start` only for everyone else.
+- The page shows `tg-feedback-bot ok` plus a `webhook registered: https://…` line on the first visit: it called `setWebhook` with `BOT_TOKEN`, registered the current origin, used `WEBHOOK_SECRET` as `secret_token` and limited `allowed_updates` to `message` / `callback_query`. It also calls `setMyCommands` to register the command menu: 14 admin commands for the admin chat (with a commands menu button), `/start` only for everyone else.
 - Only `tg-feedback-bot ok`: the webhook, origin, secret, admin chat and command list are all unchanged, so nothing is called this time.
 - `webhook register failed: …` or `command menu failed: …`: `BOT_TOKEN` / `WEBHOOK_SECRET` / `ADMIN_CHAT_ID` is wrong; fix it, click **Deploy** and open the URL again.
 
@@ -256,9 +256,10 @@ No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often
 | Tap ✅ Allow / 🚫 Ban | card turns into `✅ 已放行 <uid>` / `🚫 已拉黑 <uid>`; a banned user gets no reaction at all | after ban: `拦截`, reason `banned` |
 | `/addkw 代刷` on the admin side, then send `专业代刷` with a zero-width char between `代` and `刷` | nothing (normalized before matching) | `拦截`, reason `kw` |
 | Send `代刷联系 @somechannel` (keyword + `@mention` together) | nothing (`kw` hard drop beats `link` review) | `拦截`, reason `kw` |
-| An unverified user sends a plain message | only the captcha again, nothing relayed | `拦截`, reason `verify` |
-| Send 46+ messages within one minute | from the 46th nothing is relayed; the user gets one `⏳ 发送太快了` | `拦截`, reason `rate` |
+| An unverified user sends a plain message, then answers the captcha | only the captcha first; after answering, that first message is auto-delivered | `验证引导`, reason `verify`; delivery counted as `放行` |
+| Send 46+ messages within one minute | from the 46th nothing is relayed; the user gets one `⏳ 发送太快了` | `限流`, reason `rate` |
 | Several distinct accounts send the same ≥8-char text | after 3 distinct accounts, the 4th goes to review (repeats by the same account don't count) | `待审`, reason `dup` |
+| `/set` (no args) → tap the "链接策略" button → `/config` → tap "恢复全部默认" | toggles `review` → `drop` in one tap; `/config` marks overrides with `[KV]`; restore returns to env values | — |
 
 **⑤ Wrap up**
 
@@ -300,26 +301,36 @@ All variables are set in the Worker under **Settings → Variables and Secrets**
 | `VERIFY_LOCK_MIN` | `60` | Lockout length in minutes |
 | `DUP_THRESHOLD` | `3` | Distinct users who must have sent the same text before the next distinct sender goes to review (repeats by one account do not count); `0` disables |
 | `MEDIA_BLOCK` | empty | Blocked media kinds, comma separated: `photo,video,animation,document,audio,voice,video_note,sticker` |
+| `LINK_ALLOW` | empty | Link allowlist (comma-separated domains or `@username`); matching tokens skip the link layer |
 
 Minimal setup: Mode A only needs `ADMIN_CHAT_ID`, `BOT_TOKEN` and `WEBHOOK_SECRET` — everything else can stay on the defaults. Mode B adds `ADMIN_IDS` (optional, restricts who may operate). To tighten filtering, add entries from the table above, e.g. `MEDIA_BLOCK = sticker`.
 
+**Runtime overrides**: every filtering variable above except `BOT_TOKEN` / `ADMIN_CHAT_ID` / `WEBHOOK_SECRET` / `ADMIN_IDS` / `TOPICS` can be overridden at runtime with `/set <KEY> <value>` (stored in KV as `cfg:<KEY>`, effective immediately with no redeploy) and reverted with `/unset <KEY>`. Send `/set` with no arguments for a one-tap toggle panel, or `/config` to see all effective values and their source.
+
 ## Admin commands
 
-Send them in the admin side (your private chat with the bot, or the admin group). You may also **reply to a relayed message**, or send inside **the user's topic** (Mode B only); the target user is resolved automatically and `uid` is optional.
+Send them in the admin side (your private chat with the bot, or the admin group). Designed to minimize typing:
 
-Once the Worker URL has been opened, typing `/` in the admin chat shows a menu of these 11 commands along with a menu button (Telegram caches menus client-side — reopen the chat if it does not appear yet); regular users only see `/start` in their input hints.
+- For `/ban` `/unban` `/info` `/trust` `/reset`, omit `uid` by **replying to the user's message** or sending inside **their topic** (Mode B only) — the target is resolved automatically.
+- `/set`, `/delkw` and `/unset` **without arguments** open inline button panels: tap to toggle a switch or delete a keyword, no typing required.
+- `/stats` `/config` `/listkw` `/id` `/help` take no arguments. Only `/addkw <word>` and the explicit `/set <KEY> <value>` form require input.
+
+Once the Worker URL has been opened, typing `/` in the admin chat shows a menu of these 14 commands (ordered: observe → user actions → wordlists → switches → utilities) along with a menu button (Telegram caches menus client-side — reopen the chat if it does not appear yet); regular users only see `/start` in their input hints.
 
 | Command | Description |
 |---|---|
+| `/stats` | Today's (UTC+8) pass / review / hard-drop counts, separate verification/redirect and rate-limit counters, plus reason distribution |
 | `/ban [uid]` | Ban a user; all their later messages, commands included, are silently ignored |
 | `/unban [uid]` | Remove the ban |
+| `/info [uid]` | Show nickname, ban state, verification state, bound topic id (`-` in private mode) |
 | `/trust [uid]` | Permanently trust the user, skipping the captcha |
 | `/reset [uid]` | Clear trust and verification so the user solves the captcha again |
-| `/info [uid]` | Show nickname, ban state, verification state, bound topic id (`-` in private mode) |
-| `/stats` | Today's (UTC+8) pass / review / drop counts and top block reasons |
-| `/addkw <word>` | Append to the dynamic keyword list; `/addkw re:pattern` adds a regex |
-| `/delkw <word>` | Remove a dynamic keyword |
-| `/listkw` | Show env keyword count, remote cache size and dynamic list |
+| `/addkw <word>` | Append to the dynamic keyword list; `/addkw re:pattern` adds a regex (case-insensitive) |
+| `/delkw [index]` | No argument opens a tap-to-delete panel; also accepts an index from `/listkw` or the exact word |
+| `/listkw` | Numbered view of env keyword count, remote cache size and dynamic list |
+| `/config` | Show all effective settings and their source (`[KV]` = runtime override), with restore-default buttons |
+| `/set [KEY value]` | No argument opens a one-tap toggle panel; with arguments sets any filtering variable precisely |
+| `/unset [KEY]` | No argument opens a restore-default panel; with arguments reverts one key |
 | `/id` | Echo `chat_id` / `thread_id` / `user_id` for initial setup |
 | `/help` | Command reference |
 
@@ -351,7 +362,9 @@ All state lives in the KV namespace bound as `STATE`:
 | `v:{uid}` | Verification expiry timestamp | `VERIFY_TTL_DAYS` |
 | `tr:{uid}` / `bn:{uid}` | Permanent trust / ban flag | forever |
 | `chl:{uid}` | Current challenge answer, token and expiry | 11 minutes |
+| `pd:{uid}` | `chat_id` / `message_id` / pre-check reason of the message that triggered the captcha (no body stored); auto-delivered on success | 11 minutes |
 | `vf:{uid}` | Wrong-answer counter and lockout | 3 days |
+| `cfg:{KEY}` | Runtime override written by `/set`, takes precedence over the env var | forever |
 | `rl:{uid}` | Rate-limit window counter | ~2 minutes |
 | `kw` / `kwc` | Dynamic keywords / remote wordlist cache | forever / 7 days |
 | `dup:{hash}` | Duplicate-text tracker | 1 day |
@@ -369,8 +382,8 @@ npm test
 
 | Suite | Coverage |
 |---|---|
-| `tests/run.mjs` | 24 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, normalization bypasses, keywords and regex, drop-over-review precedence |
-| `tests/smoke.mjs` | 20-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
+| `tests/run.mjs` | 25 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, link allowlist, normalization bypasses, keywords and regex, drop-over-review precedence |
+| `tests/smoke.mjs` | 25-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha + auto-delivery → pass → relay → review → reply → ban → split stats → dynamic keywords → runtime toggle panels |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.
 
@@ -422,7 +435,7 @@ Make sure the admin group is a supergroup with Topics enabled, the bot is an adm
 <details>
 <summary><b>Captcha passed but the message was not relayed</b></summary>
 
-Passing the captcha does not replay earlier messages; ask the user to send it again. Then check `/stats` for reason distribution and `/info <uid>` for the user's state (was `/reset` used, did a keyword or rate limit hit).
+Passing the captcha auto-delivers the message that triggered it (within 10 minutes, after pre-checking it against hard filters), so the user does not need to resend. If they answered after the 10-minute window or the original message was hard-blocked, ask them to send it again. Then check `/stats` for reason distribution and `/info <uid>` for the user's state (was `/reset` used, did a keyword or rate limit hit).
 </details>
 
 <details>

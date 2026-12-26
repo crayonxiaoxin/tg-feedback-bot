@@ -90,7 +90,7 @@ const adminMsg = (id, text, extra = {}) => ({
 const callback = (id, uid, data, msgId, chatId) => ({
   callback_query: {
     id,
-    from: { id: uid, first_name: 'x' },
+    from: { id: uid, first_name: uid === 1001 ? 'Alice' : 'x' },
     data,
     message: { message_id: msgId, chat: { id: chatId, type: chatId === 1001 ? 'private' : 'supergroup' } },
   },
@@ -132,8 +132,10 @@ await step('GET health check returns 200, registers the webhook and the command 
   assert.deepEqual(userScope.payload.commands, [{ command: 'start', description: '开始使用 / Start' }]);
   const adminScope = cmds.find((c) => c.payload.scope);
   assert.deepEqual(adminScope.payload.scope, { type: 'chat', chat_id: Number(ADMIN_CHAT) });
-  const names = adminScope.payload.commands.map((c) => c.command).sort();
-  assert.deepEqual(names, ['addkw', 'ban', 'delkw', 'help', 'id', 'info', 'listkw', 'reset', 'stats', 'trust', 'unban'].sort());
+  assert.deepEqual(
+    adminScope.payload.commands.map((c) => c.command),
+    ['stats', 'ban', 'unban', 'info', 'trust', 'reset', 'addkw', 'delkw', 'listkw', 'config', 'set', 'unset', 'id', 'help']
+  );
   assert.ok(adminScope.payload.commands.every((c) => c.description && c.description.length <= 256));
 
   const btn = calls.find((c) => c.method === 'setChatMenuButton');
@@ -203,8 +205,10 @@ await step('missing env returns 500', async () => {
   assert.equal(res.status, 500);
 });
 
+const offEnv = { ...env, TOPICS: 'off' };
+
 await step('unverified user gets a captcha challenge, nothing forwarded', async () => {
-  const res = await post({ message: userMsg(10, '你好') });
+  const res = await post({ message: userMsg(10, '你好') }, { env: offEnv });
   assert.equal(res.status, 200);
   const sent = calls.filter((c) => c.method === 'sendMessage');
   assert.equal(sent.length, 1);
@@ -213,6 +217,7 @@ await step('unverified user gets a captcha challenge, nothing forwarded', async 
   assert.ok(sent[0].payload.reply_markup.inline_keyboard[0].length === 4);
   assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 0);
   assert.ok(await kv.get('chl:1001'));
+  assert.ok(await kv.get('pd:1001'), 'pending message stored as IDs only');
 });
 
 await step('wrong captcha answer is rejected and counted', async () => {
@@ -220,7 +225,7 @@ await step('wrong captcha answer is rejected and counted', async () => {
   ch.at = Date.now() - 2000; // bypass the "too fast" guard
   await kv.put('chl:1001', JSON.stringify(ch));
   const wrong = (ch.a + 1) % 4;
-  await post(callback('cb-wrong', 1001, `v|1001|${wrong}|${ch.t}`, 71, 1001));
+  await post(callback('cb-wrong', 1001, `v|1001|${wrong}|${ch.t}`, 71, 1001), { env: offEnv });
   const ans = calls.filter((c) => c.method === 'answerCallbackQuery').pop();
   assert.ok(ans, 'answerCallbackQuery called');
   assert.match(ans.payload.text, /答案不对/);
@@ -229,17 +234,22 @@ await step('wrong captcha answer is rejected and counted', async () => {
   assert.equal(await kv.get('v:1001'), null);
 });
 
-await step('correct captcha answer verifies the user', async () => {
+await step('correct captcha answer verifies the user and auto-delivers the first message', async () => {
   const ch = JSON.parse(await kv.get('chl:1001'));
-  await post(callback('cb-ok', 1001, `v|1001|${ch.a}|${ch.t}`, 71, 1001));
+  await post(callback('cb-ok', 1001, `v|1001|${ch.a}|${ch.t}`, 71, 1001), { env: offEnv });
   const ans = calls.filter((c) => c.method === 'answerCallbackQuery').pop();
   assert.match(ans.payload.text, /通过/);
   assert.ok(Number(await kv.get('v:1001')) > Date.now());
   assert.equal(await kv.get('chl:1001'), null);
+  assert.equal(await kv.get('pd:1001'), null);
   const edit = calls.find((c) => c.method === 'editMessageText');
   assert.ok(edit, 'challenge message edited');
   assert.match(edit.payload.text, /验证通过/);
   assert.deepEqual(edit.payload.reply_markup, { inline_keyboard: [] });
+  const copied = calls.find((c) => c.method === 'copyMessage');
+  assert.ok(copied, 'first message auto-delivered');
+  assert.equal(copied.payload.from_chat_id, 1001);
+  assert.equal(copied.payload.message_id, 10);
 });
 
 await step('verified message creates a forum topic and is copied to admin', async () => {
@@ -263,7 +273,7 @@ await step('verified message creates a forum topic and is copied to admin', asyn
   assert.equal(await kv.get(`tu:${ADMIN_CHAT}:777`), '1001');
   assert.equal(await kv.get('un:1001'), 'Alice');
   const st = JSON.parse(await kv.get(todayKey()));
-  assert.equal(st.p, 1);
+  assert.equal(st.p, 2); // one auto-delivered after captcha + this one
 });
 
 await step('forwarded ad from a verified user is dropped silently', async () => {
@@ -343,8 +353,9 @@ await step('/unban and /stats work', async () => {
   calls = [];
   await post({ message: adminMsg(204, '/stats') });
   const stReply = calls.filter((c) => c.method === 'sendMessage').pop();
-  assert.match(stReply.payload.text, /放行 1/);
+  assert.match(stReply.payload.text, /放行 2/);
   assert.match(stReply.payload.text, /拦截/);
+  assert.match(stReply.payload.text, /验证引导/);
   assert.match(stReply.payload.text, /forward 1/);
 });
 
@@ -388,6 +399,81 @@ await step('keyword added via /addkw blocks a later message', async () => {
   assert.equal(calls.length, 0, 'keyword hit dropped silently');
   const st = JSON.parse(await kv.get(todayKey()));
   assert.ok(st.x.kw >= 1);
+});
+
+await step('/set panel and one-tap cycling work', async () => {
+  calls = [];
+  await post({ message: adminMsg(210, '/set') });
+  const panel = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(panel.payload.text, /快捷开关/);
+  const btn = panel.payload.reply_markup.inline_keyboard.flat().find((b) => b.callback_data === 's|c|LINK_POLICY');
+  assert.ok(btn, 'link policy button present');
+  assert.match(btn.text, /review/);
+
+  calls = [];
+  await post(callback('cb-set', 9001, 's|c|LINK_POLICY', panel.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:LINK_POLICY'), 'drop');
+  const edit = calls.find((c) => c.method === 'editMessageText');
+  assert.ok(edit, 'panel redrawn');
+  const updated = edit.payload.reply_markup.inline_keyboard.flat().find((b) => b.callback_data === 's|c|LINK_POLICY');
+  assert.match(updated.text, /链接策略: drop/);
+  const ans = calls.find((c) => c.method === 'answerCallbackQuery');
+  assert.match(ans.payload.text, /drop/);
+});
+
+await step('non-admin settings callback is refused', async () => {
+  await post(callback('cb-sx', 5555, 's|c|VERIFY', 1, 5555));
+  const ans = calls.filter((c) => c.method === 'answerCallbackQuery').pop();
+  assert.match(ans.payload.text, /not allowed/);
+  assert.equal(await kv.get('cfg:VERIFY'), null);
+});
+
+await step('/set with arguments, LINK_ALLOW, /config and /unset', async () => {
+  await post({ message: adminMsg(211, '/set LINK_ALLOW example.com') });
+  assert.equal(await kv.get('cfg:LINK_ALLOW'), 'example.com');
+  calls = [];
+  await post({ message: userMsg(17, '看看 https://example.com/price') });
+  assert.equal(calls.filter((c) => c.method === 'sendMessage').length, 0, 'whitelisted link not held for review');
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 1, 'message relayed');
+
+  calls = [];
+  await post({ message: adminMsg(212, '/config') });
+  const cfgText = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(cfgText.payload.text, /LINK_ALLOW: example\.com \[KV\]/);
+  assert.ok(cfgText.payload.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 's|r|*'));
+
+  calls = [];
+  await post(callback('cb-reset', 9001, 's|r|*', 950, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:LINK_ALLOW'), null);
+  assert.equal(await kv.get('cfg:LINK_POLICY'), null);
+  const ans = calls.find((c) => c.method === 'answerCallbackQuery');
+  assert.match(ans.payload.text, /恢复默认/);
+});
+
+await step('/delkw panel and button deletion', async () => {
+  await kv.put('kw', JSON.stringify([]));
+  await post({ message: adminMsg(215, '/addkw 引流') });
+  await post({ message: adminMsg(216, '/addkw 代发') });
+  calls = [];
+  await post({ message: adminMsg(217, '/delkw') });
+  const panel = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(panel.payload.text, /点按钮删除/);
+  const btn = panel.payload.reply_markup.inline_keyboard.flat().find((b) => b.callback_data === 'k|d|0');
+  assert.ok(btn);
+  calls = [];
+  await post(callback('cb-kw', 9001, 'k|d|0', panel.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.deepEqual(JSON.parse(await kv.get('kw')), ['代发']);
+  await post({ message: adminMsg(218, '/delkw 1') });
+  assert.deepEqual(JSON.parse(await kv.get('kw')), []);
+});
+
+await step('stats separates verification and rate-limit from hard drops', async () => {
+  await kv.put(todayKey(), JSON.stringify({ p: 2, r: 0, d: 3, v: 7, f: 4, x: { kw: 3 } }));
+  calls = [];
+  await post({ message: adminMsg(219, '/stats') });
+  const txt = calls.filter((c) => c.method === 'sendMessage').pop().payload.text;
+  assert.match(txt, /放行 2 · 待审 0 · 拦截 3/);
+  assert.match(txt, /验证引导 7 · 限流 4/);
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

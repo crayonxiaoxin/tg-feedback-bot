@@ -27,7 +27,7 @@
 - **不止拦截转发**：`via_bot`、链接与 `@mention`、归一化关键词、频率限制、算术验证、重复文案共六层兜底。
 - **默认极简部署**：直接用你和机器人的私聊当管理端，不需要建群、不需要关 Group Privacy、不需要开 Topics。
 - **可解释**：每条消息的处置结果都带原因码，`/stats` 直接看当日拦截分布；日志只记原因不存正文。
-- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 24 条规则用例 + 20 步端到端冒烟。
+- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 25 条规则用例 + 25 步端到端冒烟。
 - **自托管、无锁定**：单个 `worker.js`（约 880 行），只依赖 Cloudflare KV，MIT 许可。
 
 ## 目录
@@ -59,7 +59,7 @@
 | 入口风控 | 转发消息、`via_bot`、媒体类型开关、链接/提及/手机号、关键词（归一化 + 正则）、频率限制、算术验证、重复文案 |
 | 首次验证 | 本地生成四选一算术题，800ms 内点击判为脚本；答错 3 次锁定 1 小时；通过后 30 天免验证 |
 | 关键词 | `KEYWORDS_LOCAL` 环境变量、`/addkw` 动态词表、`BLOCKLIST_URL` 远程词表（15 分钟懒刷新、KV 缓存 7 天） |
-| 管理命令 | `/ban` `/unban` `/trust` `/reset` `/info` `/stats` `/addkw` `/delkw` `/listkw` `/id` `/help`；打开 Worker 网址时自动注册命令菜单（管理端 11 条，普通用户仅 `/start`） |
+| 管理命令 | `/stats` `/ban` `/unban` `/info` `/trust` `/reset` `/addkw` `/delkw` `/listkw` `/config` `/set` `/unset` `/id` `/help`；高频开关与删词支持点按面板、免输入；打开 Worker 网址时自动注册命令菜单（管理端 14 条，普通用户仅 `/start`） |
 | 安全 | 校验 `X-Telegram-Bot-Api-Secret-Token` 请求头；管理员操作仅限 `ADMIN_CHAT_ID`；`ADMIN_IDS` 可细分管理员 |
 | 运行环境 | Cloudflare Workers 免费套餐 + KV，无需服务器、数据库或外部 API |
 
@@ -101,7 +101,7 @@ flowchart TD
 | 5 | 机器人来源 | 消息带 `via_bot`（经内联或第三方 bot 发送） | `drop` | `BLOCK_VIA_BOT=1\|0` |
 | 6 | 媒体 | 命中的媒体类型（`photo`、`video`、`sticker` 等） | `drop` | `MEDIA_BLOCK` |
 | 7 | 关键词 | 本地词 + 动态词 + 远程词表，归一化后匹配；`re:` 前缀按正则匹配原文 | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
-| 8 | 链接 | `url` / `text_link` / `mention` / `phone_number` 实体，或域名、`t.me`、`@username` 正则 | `review` | `LINK_POLICY=review\|drop\|off` |
+| 8 | 链接 | `url` / `text_link` / `mention` / `phone_number` 实体，或域名、`t.me`、`@username` 正则；`LINK_ALLOW` 中的域名/账号豁免 | `review` | `LINK_POLICY=review\|drop\|off` / `LINK_ALLOW` |
 | 9 | 重复文案 | 归一化后长度 ≥ 8 的文本，已有 `DUP_THRESHOLD` 个不同用户发过时，下一个不同用户发送即触发 | `review` | `DUP_THRESHOLD`（`0` 关闭） |
 | 10 | 放行 | 以上均未命中 | `pass` | — |
 
@@ -204,7 +204,7 @@ npx wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
 https://tg-feedback-bot.<your-subdomain>.workers.dev
 ```
 
-- 页面显示 `tg-feedback-bot ok` 和一行 `webhook registered: https://…`：首次打开时它已用 `BOT_TOKEN` 调 `setWebhook`，把当前网址登记为 Webhook，`secret_token` 取 `WEBHOOK_SECRET`，`allowed_updates` 限定为 `message` / `callback_query`。同时还调 `setMyCommands` 注册命令菜单：管理端聊天是 11 条管理命令（并设好菜单按钮），其他用户只看到 `/start`。
+- 页面显示 `tg-feedback-bot ok` 和一行 `webhook registered: https://…`：首次打开时它已用 `BOT_TOKEN` 调 `setWebhook`，把当前网址登记为 Webhook，`secret_token` 取 `WEBHOOK_SECRET`，`allowed_updates` 限定为 `message` / `callback_query`。同时还调 `setMyCommands` 注册命令菜单：管理端聊天是 14 条管理命令（并设好菜单按钮），其他用户只看到 `/start`。
 - 只有一行 `tg-feedback-bot ok`：之前已登记过，且访问地址、Secret、管理员 chat 与命令列表都没变，这次不做任何操作。
 - 出现 `webhook register failed: …` 或 `command menu failed: …`：`BOT_TOKEN` / `WEBHOOK_SECRET` / `ADMIN_CHAT_ID` 有问题，改完点 **Deploy** 后再打开一次。
 
@@ -253,7 +253,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `/id` | 回复 `chat_id: …`、`thread_id: -`、`user_id: …`；`chat_id` 必须和 `ADMIN_CHAT_ID` 完全一致 |
 | `/stats` | `📊 今日 (…, UTC+8) 放行 0 · 待审 0 · 拦截 0`（刚部署应为 0） |
 | `/help` | 命令列表 |
-| 输入 `/` | 弹出 11 条管理命令菜单（没看到就重开一次对话） |
+| 输入 `/` | 弹出 14 条管理命令菜单（没看到就重开一次对话） |
 
 三条都没回应（且 ① 全部通过）：`ADMIN_CHAT_ID` 填错（最常见是填成了 bot 的 id，或 uid 前多了 `-`）；方式 B 还可能是没关 Group Privacy。
 
@@ -262,7 +262,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | 步骤 | 用户做什么 | 管理端应看到 | 用户端应收到 |
 |---|---|---|---|
 | 1 | 发 `/start` | 无 | 欢迎语 + 一道算术题（4 个按钮） |
-| 2 | 点对答案 | 无 | 卡片变为 `✅ 验证通过，请重新发送你的消息`（连错 3 次锁 1 小时，`/reset <uid>` 立即解锁） |
+| 2 | 点对答案 | 无 | 卡片变为 `✅ 验证通过，已自动转达你的第一条消息`（连错 3 次锁 1 小时，`/reset <uid>` 立即解锁） |
 | 3 | 发一句普通文字 | 一条来自 bot 的消息，下方带 `👤 昵称 · uid` 按钮（话题模式则出现在该用户的 topic 里） | — |
 | 4 | — | **长按/右键第 3 步那条消息 → Reply**，回一句话 | 收到这条回复（来自 bot，看不到你的账号） |
 | 5 | 发图片或文件 | 同样被转发（媒体默认全放行） | — |
@@ -277,9 +277,10 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | 点 ✅ 放行 / 🚫 拉黑 | 卡片变成 `✅ 已放行 <uid>` / `🚫 已拉黑 <uid>`；拉黑后该用户发什么都无反应 | 拉黑后 `拦截` 原因 `banned` |
 | 管理端发 `/addkw 代刷`，用户发 `专业代刷`（在“代”和“刷”之间插一个零宽字符再发） | 无反应（先归一化再匹配） | `拦截` 原因 `kw` |
 | 用户发 `代刷联系 @somechannel`（同时含关键词和 `@mention`） | 无反应（`kw` 硬拦截优先于 `link` 待审） | `拦截` 原因 `kw` |
-| 未验证用户发普通消息 | 只有验证题，不转发 | `拦截` 原因 `verify` |
-| 1 分钟内连发 46 条以上 | 第 46 条起不再转发，用户只收到一次 `⏳ 发送太快了` | `拦截` 原因 `rate` |
+| 未验证用户直接发普通消息，再点对答案 | 先只有验证题；答对后这条消息自动补发到管理端（无需重发） | `验证引导` 原因 `verify`，补发计入 `放行` |
+| 1 分钟内连发 46 条以上 | 第 46 条起不再转发，用户只收到一次 `⏳ 发送太快了` | `限流` 原因 `rate` |
 | 多个不同账号发同一段 ≥8 字文案 | 已有 3 个不同账号发过后，第 4 个进待审（同一人重复发不计数） | `待审` 原因 `dup` |
+| 管理端发 `/set`（无参数）→ 点「链接策略」按钮 → 再发 `/config` → 点「恢复全部默认」 | 点一下从 `review` 切到 `drop`；`/config` 显示 `[KV]` 标记；恢复后回到环境变量值 | — |
 
 **⑤ 收尾**
 
@@ -324,26 +325,36 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `VERIFY_LOCK_MIN` | `60` | 锁定时长（分钟） |
 | `DUP_THRESHOLD` | `3` | 同一段文案已有多少个不同用户发过后，下一个不同用户发送即转待审（同一人重复发不计数）；`0` 关闭 |
 | `MEDIA_BLOCK` | 空 | 禁止的媒体类型，逗号分隔：`photo,video,animation,document,audio,voice,video_note,sticker` |
+| `LINK_ALLOW` | 空 | 链接白名单，逗号分隔域名或 `@username`，命中后跳过链接层 |
 
 最小可用配置：方式 A 只填 `ADMIN_CHAT_ID`、`BOT_TOKEN`、`WEBHOOK_SECRET` 三项即可，其余全部用默认值；方式 B 再加上 `ADMIN_IDS`（限制谁能操作，可选）。想收紧风控就按上表加，例如 `MEDIA_BLOCK = sticker` 禁止贴纸。
 
+**在线覆盖**：上表除 `BOT_TOKEN` / `ADMIN_CHAT_ID` / `WEBHOOK_SECRET` / `ADMIN_IDS` / `TOPICS` 外的风控变量，都可在管理端用 `/set <KEY> <值>` 临时覆盖（写入 KV 的 `cfg:<KEY>`，即时生效、无需重新 Deploy），用 `/unset <KEY>` 恢复环境变量默认值；发 `/set` 不带参数会弹出一键切换的快捷开关面板，发 `/config` 可查看当前全部生效值与来源。
+
 ## 管理员命令
 
-在管理端（与机器人的私聊，或管理群）中发送。也可以**回复某条转发的消息**，或在**该用户的话题内**发送（仅方式 B），此时会自动找到对应用户，无需填写 uid。
+在管理端（与机器人的私聊，或管理群）中发送。设计原则是**能省就省、能点就不打**：
 
-打开过 Worker 网址后，管理端聊天输入 `/` 会弹出这 11 条命令的菜单，并出现菜单按钮（Telegram 客户端有缓存，没看到就重开一次该对话）；普通用户的输入提示里只有 `/start`。
+- `/ban` `/unban` `/info` `/trust` `/reset` 的 `uid` 可省略：**回复该用户的消息**，或在**该用户的话题内**发送（仅方式 B），即自动定位用户。
+- `/set`、`/delkw`、`/unset` **不带参数**会弹出内联按钮面板，点一下就能切换开关或删除词条，无需输入键名或正则。
+- `/stats` `/config` `/listkw` `/id` `/help` 直接发送即可，无需参数；只有 `/addkw <词>` 和 `/set <KEY> <值>` 的精确模式需要输入。
+
+打开过 Worker 网址后，管理端聊天输入 `/` 会弹出这 14 条命令的菜单（按「观测 → 用户处置 → 词表 → 开关 → 辅助」排序），并出现菜单按钮（Telegram 客户端有缓存，没看到就重开一次该对话）；普通用户的输入提示里只有 `/start`。
 
 | 命令 | 说明 |
 |---|---|
+| `/stats` | 当日（UTC+8）放行 / 待审 / 硬拦截数量，验证引导与限流单独计数，附原因分布 |
 | `/ban [uid]` | 封禁用户，之后其所有消息（含命令）静默忽略 |
 | `/unban [uid]` | 解除封禁 |
+| `/info [uid]` | 查看昵称、封禁状态、验证状态、绑定的话题 ID（私聊模式下话题为 `-`） |
 | `/trust [uid]` | 永久信任，跳过验证 |
 | `/reset [uid]` | 清除信任与验证状态，下次需重新答题 |
-| `/info [uid]` | 查看昵称、封禁状态、验证状态、绑定的话题 ID（私聊模式下话题为 `-`） |
-| `/stats` | 当日（UTC+8）放行 / 待审 / 拦截数量及拦截原因 Top |
-| `/addkw <词>` | 向动态词表追加关键词；`/addkw re:正则` 添加正则规则 |
-| `/delkw <词>` | 从动态词表删除关键词 |
-| `/listkw` | 查看环境变量词数、远程词表缓存条数、动态词表内容 |
+| `/addkw <词>` | 向动态词表追加关键词；`/addkw re:正则` 添加正则规则（不区分大小写） |
+| `/delkw [序号]` | 不带参数弹按钮面板点选删除；也可传 `/listkw` 中的序号或完整词 |
+| `/listkw` | 带序号查看环境变量词数、远程词表缓存条数、动态词表内容 |
+| `/config` | 查看当前全部生效配置与来源（`[KV]` 表示在线覆盖），带「恢复默认」按钮 |
+| `/set [KEY 值]` | 不带参数弹一键切换面板；带参数精确设置任一风控变量 |
+| `/unset [KEY]` | 不带参数弹恢复默认面板；带参数恢复指定项 |
 | `/id` | 回显当前 `chat_id` / `thread_id` / `user_id`，首次配置时用 |
 | `/help` | 命令列表与用法提示 |
 
@@ -378,7 +389,9 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `v:{uid}` | 验证过期时间戳 | 按 `VERIFY_TTL_DAYS` |
 | `tr:{uid}` / `bn:{uid}` | 永久信任 / 封禁标记 | 永久 |
 | `chl:{uid}` | 当前验证题答案、token 与过期时间 | 11 分钟 |
+| `pd:{uid}` | 触发验证的那条消息的 `chat_id` / `message_id` / 预检原因（不存正文），答对后自动补发 | 11 分钟 |
 | `vf:{uid}` | 答错计数与锁定时间 | 3 天 |
+| `cfg:{KEY}` | `/set` 在线覆盖的风控变量值，优先于环境变量 | 永久 |
 | `rl:{uid}` | 频率限制窗口计数 | 约 2 分钟 |
 | `kw` / `kwc` | 动态词表 / 远程词表缓存 | 永久 / 7 天 |
 | `dup:{hash}` | 重复文案去重记录 | 1 天 |
@@ -396,8 +409,8 @@ npm test
 
 | 测试 | 内容 |
 |---|---|
-| `tests/run.mjs` | 24 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、归一化绕过、关键词与正则、drop 优先于 review 的层级优先级 |
-| `tests/smoke.mjs` | 20 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计 → 动态词表」完整链路 |
+| `tests/run.mjs` | 25 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、链接白名单、归一化绕过、关键词与正则、drop 优先于 review 的层级优先级 |
+| `tests/smoke.mjs` | 25 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证与补发 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计拆分 → 动态词表 → 在线开关面板」完整链路 |
 
 修改规则、词表或判定顺序时请先跑一遍测试。新增规则建议同时补充用例，并保持 `inspect()` 无副作用。
 
@@ -469,7 +482,7 @@ npm test
 <details>
 <summary><b>用户答对了验证题，消息还是没转发</b></summary>
 
-验证通过后不会自动补发之前的消息，需要用户重新发送。另外检查是否命中后续规则：`/stats` 查看拦截原因分布，`/info <uid>` 查看该用户状态（是否被 `/reset`、是否命中关键词或频率限制）。
+验证通过后 bot 会自动补发触发验证的那条消息（10 分钟内有效，且已预先经过关键词/转发等规则检查），无需用户重发；如果超过 10 分钟才答对，或那条消息本身就是硬拦截内容，则需要用户重新发送。另外检查是否命中后续规则：`/stats` 查看拦截原因分布，`/info <uid>` 查看该用户状态（是否被 `/reset`、是否命中关键词或频率限制）。
 </details>
 
 <details>

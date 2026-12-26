@@ -7,7 +7,7 @@
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
 cd tg-feedback-bot
-npm test          # 24 条规则单测 + 20 步端到端冒烟
+npm test          # 25 条规则单测 + 25 步端到端冒烟
 ```
 
 修改完规则、词表或判定顺序，请先跑测试；新增规则时同时补充用例。
@@ -21,6 +21,8 @@ npm test          # 24 条规则单测 + 20 步端到端冒烟
 5. **不写入敏感内容**：KV 与日志中不保存消息正文、token 或用户隐私字段。
 6. **管理命令三处同步**：新增或改名管理命令时，同时更新 `handleAdminCommand()`、`ADMIN_COMMANDS`（命令菜单）与 README 命令表，并在冒烟测试里覆盖。
 7. **drop 优先于 review**：`inspect()` 分两阶段，所有产出 `drop` 的规则先判，全部未命中后才判 `review`；新增软性待审规则时不得抢在硬拦截之前，并补一条优先级用例。
+8. **在线设置同步**：新增可在线覆盖的风控变量时，同时更新 `SETTABLE`、`SETTABLE_LABEL`、`loadCfg()` 与中英文配置表；可一键切换的项再加入 `QUICK_CYCLE`。敏感项（`BOT_TOKEN` / `ADMIN_CHAT_ID` / `WEBHOOK_SECRET` / `ADMIN_IDS` / `TOPICS`）不进 `SETTABLE`。
+9. **命令尽量免输入**：目标 uid 能通过回复消息或话题自动定位时不要要求手填；开关与删词优先提供点按面板，减少命令参数。
 
 ## 提交规范
 

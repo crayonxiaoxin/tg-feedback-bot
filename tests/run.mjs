@@ -101,6 +101,12 @@ check('linkPolicy=drop drops links', () => {
   assert.deepEqual(inspect(base({ text: 't.me/spam' }), { ...cfg, linkPolicy: 'drop' }), { action: 'drop', reason: 'link' });
 });
 
+check('LINK_ALLOW exempts whitelisted domains and mentions', () => {
+  const c = { ...cfg, linkAllow: ['example.com', '@mybot'] };
+  assert.deepEqual(inspect(base({ text: '详情看 https://example.com/a 或 @mybot' }), c), { action: 'pass', reason: null });
+  assert.deepEqual(inspect(base({ text: '详情看 https://example.com/a 和 t.me/spam' }), c), { action: 'review', reason: 'link' });
+});
+
 check('keyword hits are dropped', () => {
   assert.deepEqual(inspect(base({ text: '加v领福利' }), cfg), { action: 'drop', reason: 'kw' });
   assert.deepEqual(inspect(base({ text: '稳定返佣渠道' }), cfg), { action: 'drop', reason: 'kw' });

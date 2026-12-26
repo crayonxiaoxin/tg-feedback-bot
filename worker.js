@@ -18,22 +18,112 @@ function listOf(v) {
     .filter(Boolean);
 }
 
-function loadCfg(env) {
+// Settings that can be changed at runtime via /set, /unset and the button panels.
+// Stored in KV as cfg:<KEY>; when present they override the Dashboard env var.
+const SETTABLE = {
+  LINK_POLICY: { kind: 'enum', values: ['review', 'drop', 'off'] },
+  BLOCK_FORWARD: { kind: 'enum', values: ['drop', 'review', 'off'] },
+  BLOCK_VIA_BOT: { kind: 'enum', values: ['1', '0'] },
+  VERIFY: { kind: 'enum', values: ['on', 'off'] },
+  VERIFY_TTL_DAYS: { kind: 'int', min: 1, max: 3650 },
+  VERIFY_MAX_FAILS: { kind: 'int', min: 1, max: 20 },
+  VERIFY_LOCK_MIN: { kind: 'int', min: 1, max: 1440 },
+  RATE_LIMIT: { kind: 'int', min: 1, max: 1000 },
+  RATE_WINDOW: { kind: 'int', min: 1, max: 3600 },
+  DUP_THRESHOLD: { kind: 'int', min: 0, max: 100 },
+  MEDIA_BLOCK: { kind: 'list' },
+  KEYWORDS_LOCAL: { kind: 'list' },
+  BLOCKLIST_URL: { kind: 'url' },
+  LINK_ALLOW: { kind: 'list' },
+};
+
+const SETTABLE_LABEL = {
+  LINK_POLICY: '链接策略',
+  BLOCK_FORWARD: '转发策略',
+  BLOCK_VIA_BOT: '拦截 via_bot',
+  VERIFY: '算术验证',
+  VERIFY_TTL_DAYS: '验证有效期(天)',
+  VERIFY_MAX_FAILS: '验证容错次数',
+  VERIFY_LOCK_MIN: '验证锁定时长(分)',
+  RATE_LIMIT: '频率上限(条)',
+  RATE_WINDOW: '频率窗口(秒)',
+  DUP_THRESHOLD: '重复文案阈值',
+  MEDIA_BLOCK: '拦截媒体类型',
+  KEYWORDS_LOCAL: '本地词表',
+  BLOCKLIST_URL: '远程词表URL',
+  LINK_ALLOW: '链接白名单',
+};
+
+// One-tap cycling buttons on the /set panel (no typing needed).
+const QUICK_CYCLE = {
+  LINK_POLICY: ['review', 'drop', 'off'],
+  BLOCK_FORWARD: ['drop', 'review', 'off'],
+  VERIFY: ['on', 'off'],
+  BLOCK_VIA_BOT: ['1', '0'],
+  DUP_THRESHOLD: ['3', '5', '0'],
+};
+
+const CFG_FALLBACK = {
+  BLOCK_FORWARD: 'drop', BLOCK_VIA_BOT: '1', LINK_POLICY: 'review',
+  RATE_LIMIT: '45', RATE_WINDOW: '60', VERIFY: 'on',
+  VERIFY_TTL_DAYS: '30', VERIFY_MAX_FAILS: '3', VERIFY_LOCK_MIN: '60',
+  DUP_THRESHOLD: '3',
+};
+
+function effectiveOf(env, key) {
+  const v = env[key];
+  if (v !== undefined && v !== null && String(v) !== '') return String(v);
+  return CFG_FALLBACK[key] || '';
+}
+
+async function loadCfg(env) {
+  const o = { ...env };
+  if (env.STATE) {
+    const keys = Object.keys(SETTABLE);
+    const vals = await Promise.all(keys.map((k) => env.STATE.get(`cfg:${k}`).catch(() => null)));
+    keys.forEach((k, i) => {
+      if (vals[i] !== null && vals[i] !== undefined) o[k] = vals[i];
+    });
+  }
   return {
-    blockForward: String(env.BLOCK_FORWARD || 'drop').toLowerCase(), // drop | review | off
-    blockViaBot: String(env.BLOCK_VIA_BOT || '1') !== '0',
-    linkPolicy: String(env.LINK_POLICY || 'review').toLowerCase(), // review | drop | off
-    rateLimit: intOf(env.RATE_LIMIT, 45),
-    rateWindow: intOf(env.RATE_WINDOW, 60),
-    verify: String(env.VERIFY || 'on').toLowerCase() !== 'off',
-    verifyTtlDays: intOf(env.VERIFY_TTL_DAYS, 30),
-    verifyMaxFails: intOf(env.VERIFY_MAX_FAILS, 3),
-    verifyLockMin: intOf(env.VERIFY_LOCK_MIN, 60),
-    mediaBlock: listOf(env.MEDIA_BLOCK).map((s) => s.toLowerCase()),
-    dupThreshold: intOf(env.DUP_THRESHOLD, 3),
-    envKeywords: listOf(env.KEYWORDS_LOCAL),
-    blocklistUrl: env.BLOCKLIST_URL || '',
+    blockForward: effectiveOf(o, 'BLOCK_FORWARD').toLowerCase(), // drop | review | off
+    blockViaBot: effectiveOf(o, 'BLOCK_VIA_BOT').toLowerCase() !== '0',
+    linkPolicy: effectiveOf(o, 'LINK_POLICY').toLowerCase(), // review | drop | off
+    rateLimit: intOf(effectiveOf(o, 'RATE_LIMIT'), 45),
+    rateWindow: intOf(effectiveOf(o, 'RATE_WINDOW'), 60),
+    verify: effectiveOf(o, 'VERIFY').toLowerCase() !== 'off',
+    verifyTtlDays: intOf(effectiveOf(o, 'VERIFY_TTL_DAYS'), 30),
+    verifyMaxFails: intOf(effectiveOf(o, 'VERIFY_MAX_FAILS'), 3),
+    verifyLockMin: intOf(effectiveOf(o, 'VERIFY_LOCK_MIN'), 60),
+    mediaBlock: listOf(o.MEDIA_BLOCK).map((s) => s.toLowerCase()),
+    dupThreshold: intOf(effectiveOf(o, 'DUP_THRESHOLD'), 3),
+    envKeywords: listOf(o.KEYWORDS_LOCAL),
+    blocklistUrl: o.BLOCKLIST_URL || '',
+    linkAllow: listOf(o.LINK_ALLOW).map((s) => s.toLowerCase()),
   };
+}
+
+function parseSetting(key, value) {
+  const spec = SETTABLE[key];
+  if (!spec) return { ok: false, msg: `未知配置项: ${key}` };
+  const v = String(value || '').trim();
+  if (!v) return { ok: false, msg: '用法: /set <KEY> <值>' };
+  if (spec.kind === 'enum') {
+    const low = v.toLowerCase();
+    if (!spec.values.includes(low)) return { ok: false, msg: `可选值: ${spec.values.join(' / ')}` };
+    return { ok: true, value: low };
+  }
+  if (spec.kind === 'int') {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < spec.min || n > spec.max) {
+      return { ok: false, msg: `需为 ${spec.min}–${spec.max} 的整数` };
+    }
+    return { ok: true, value: String(n) };
+  }
+  if (spec.kind === 'url' && !/^https?:\/\//i.test(v)) {
+    return { ok: false, msg: '需以 http:// 或 https:// 开头' };
+  }
+  return { ok: true, value: v };
 }
 
 /* ------------------------------ helpers ------------------------------ */
@@ -156,6 +246,29 @@ function hasLinkEntity(msg) {
   );
 }
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function linkHit(msg, raw, allow) {
+  if (!allow || !allow.length) return hasLinkEntity(msg) || LINK_RE.test(raw);
+  // Drop whole tokens (including the URL scheme) that contain a whitelisted entry.
+  const allowRe = new RegExp(
+    `[^\\s,，;；、)"'<>]*(?:${allow.map(escapeRegExp).join('|')})[^\\s,，;；、)"'<>]*`,
+    'gi'
+  );
+  const text = raw.replace(allowRe, '');
+  const ents = msg.entities || msg.caption_entities || [];
+  const entityHit = ents.some((e) => {
+    if (e.type !== 'url' && e.type !== 'text_link' && e.type !== 'mention' && e.type !== 'phone_number') {
+      return false;
+    }
+    const frag = (e.type === 'text_link' ? e.url || '' : raw.slice(e.offset, e.offset + e.length)).toLowerCase();
+    return !allow.some((a) => frag.includes(a));
+  });
+  return entityHit || LINK_RE.test(text);
+}
+
 /**
  * Pure verdict for layers 1-5. Returns { action: 'pass' | 'review' | 'drop', reason }.
  * Two phases: every `drop` rule wins over any `review` rule, so a soft "hold for
@@ -177,8 +290,8 @@ export function inspect(msg, cfg) {
   // 3. blocked media kinds
   const kind = mediaKind(msg);
   if ((cfg.mediaBlock || []).includes(kind)) verdicts.push({ action: 'drop', reason: `media:${kind}` });
-  // 4. links / mentions / phone numbers
-  if (cfg.linkPolicy && cfg.linkPolicy !== 'off' && (hasLinkEntity(msg) || LINK_RE.test(raw))) {
+  // 4. links / mentions / phone numbers (LINK_ALLOW entries are exempt)
+  if (cfg.linkPolicy && cfg.linkPolicy !== 'off' && linkHit(msg, raw, cfg.linkAllow)) {
     verdicts.push(
       cfg.linkPolicy === 'drop'
         ? { action: 'drop', reason: 'link' }
@@ -306,6 +419,8 @@ async function bump(env, action, reason) {
     if (!s || typeof s !== 'object') s = { p: 0, r: 0, d: 0, x: {} };
     if (action === 'pass') s.p += 1;
     else if (action === 'review') s.r += 1;
+    else if (reason === 'verify') s.v = (s.v || 0) + 1;
+    else if (reason === 'rate') s.f = (s.f || 0) + 1;
     else s.d += 1;
     if (reason) s.x[reason] = (s.x[reason] || 0) + 1;
     await env.STATE.put(key, JSON.stringify(s), { expirationTtl: 8 * 86400 });
@@ -323,7 +438,7 @@ async function dupHit(env, uid, rawText, threshold) {
   if (d.u.includes(uid)) return false;
   if (d.n >= threshold) return true;
   if (d.u.length < 20) d.u.push(uid);
-  d.n = d.u.length;
+  d.n = (d.n || 0) + 1;
   await env.STATE.put(key, JSON.stringify(d), { expirationTtl: 86400 });
   return false;
 }
@@ -466,7 +581,7 @@ export function makeQuestion() {
   return { q: `${a} ${op} ${b} = ?`, options, a: options.indexOf(ans) };
 }
 
-async function sendChallenge(env, uid, cfg) {
+async function sendChallenge(env, uid) {
   const vf = await getFail(env, uid);
   if (vf.lock > Date.now()) {
     const mins = Math.max(1, Math.ceil((vf.lock - Date.now()) / 60000));
@@ -500,7 +615,7 @@ async function sendChallenge(env, uid, cfg) {
 
 async function handleUserMessage(m, env) {
   const uid = m.chat.id;
-  const cfg = loadCfg(env);
+  const cfg = await loadCfg(env);
   const text = m.text || '';
 
   // banned users are silently ignored, commands included
@@ -519,7 +634,7 @@ async function handleUserMessage(m, env) {
         });
       } else {
         await tg(env, 'sendMessage', { chat_id: uid, text: WELCOME });
-        await sendChallenge(env, uid, cfg);
+        await sendChallenge(env, uid);
       }
     }
     return;
@@ -538,9 +653,23 @@ async function handleUserMessage(m, env) {
     return;
   }
 
-  // captcha gate
+  // captcha gate (pre-check so the original message can be auto-delivered after verification)
   if (cfg.verify && !(await isVerified(env, uid))) {
-    await sendChallenge(env, uid, cfg);
+    const keywords = await loadKeywords(env, cfg);
+    const pre = inspect(m, { ...cfg, keywords });
+    if (pre.action !== 'drop') {
+      await env.STATE.put(
+        `pd:${uid}`,
+        JSON.stringify({
+          c: m.chat.id,
+          m: m.message_id,
+          reason: pre.action === 'review' ? pre.reason : null,
+          exp: Date.now() + 10 * 60000,
+        }),
+        { expirationTtl: 660 }
+      );
+    }
+    await sendChallenge(env, uid);
     await bump(env, 'drop', 'verify');
     return;
   }
@@ -581,7 +710,7 @@ async function handleVerifyCallback(q, env) {
   if (!q.from || q.from.id !== uid) {
     return answerCallback(env, q.id, '这个验证不是发给你的 / Not for you');
   }
-  const cfg = loadCfg(env);
+  const cfg = await loadCfg(env);
   const vf = await getFail(env, uid);
   if (vf.lock > Date.now()) {
     const mins = Math.max(1, Math.ceil((vf.lock - Date.now()) / 60000));
@@ -609,9 +738,26 @@ async function handleVerifyCallback(q, env) {
       await tg(env, 'editMessageText', {
         chat_id: chatId,
         message_id: msgId,
-        text: '✅ 验证通过，请重新发送你的消息。\n✅ Verified! Send your message again.',
+        text: '✅ 验证通过，已自动转达你的第一条消息。\n✅ Verified! Your first message has been forwarded.',
         reply_markup: { inline_keyboard: [] },
       });
+    }
+    // auto-deliver the message that triggered the challenge (only message IDs are stored)
+    const pd = await readJson(env, `pd:${uid}`, null);
+    await env.STATE.delete(`pd:${uid}`);
+    if (pd && pd.c && pd.m && Date.now() < (pd.exp || 0)) {
+      const from = q.from || {};
+      const pseudo = {
+        chat: { id: pd.c },
+        message_id: pd.m,
+        from: {
+          id: uid,
+          first_name: [from.first_name, from.last_name].filter(Boolean).join(' '),
+          username: from.username,
+        },
+      };
+      await deliver(pseudo, env, uid, pd.reason || null);
+      await bump(env, pd.reason ? 'review' : 'pass', pd.reason || undefined);
     }
     return answerCallback(env, q.id, '✅ 通过 / Passed');
   }
@@ -628,6 +774,7 @@ async function handleVerifyCallback(q, env) {
 
   if (locked) {
     await env.STATE.delete(`chl:${uid}`);
+    await env.STATE.delete(`pd:${uid}`);
     if (chatId && msgId) {
       await tg(env, 'editMessageText', {
         chat_id: chatId,
@@ -656,17 +803,29 @@ async function editReviewCard(env, q, label) {
   });
 }
 
-async function handleReviewCallback(q, env) {
-  const parts = String(q.data || '').split('|');
-  const act = parts[1];
-  const uid = Number(parts[2]);
+async function isAdminCallback(env, q) {
   const msg = q.message;
   const adminIds = listOf(env.ADMIN_IDS).map(Number);
   const fromAdminChat = msg && String(msg.chat.id) === String(env.ADMIN_CHAT_ID);
   const fromAdmin = !adminIds.length || adminIds.includes(q.from && q.from.id);
-  if (!fromAdminChat || !fromAdmin) {
-    return answerCallback(env, q.id, '无权限 / not allowed', true);
-  }
+  return fromAdminChat && fromAdmin;
+}
+
+async function redrawPanel(env, msg, panel) {
+  if (!msg || !msg.chat || !msg.message_id) return;
+  await tg(env, 'editMessageText', {
+    chat_id: msg.chat.id,
+    message_id: msg.message_id,
+    text: panel.text,
+    reply_markup: panel.reply_markup || { inline_keyboard: [] },
+  });
+}
+
+async function handleReviewCallback(q, env) {
+  if (!(await isAdminCallback(env, q))) return answerCallback(env, q.id, '无权限 / not allowed', true);
+  const parts = String(q.data || '').split('|');
+  const act = parts[1];
+  const uid = Number(parts[2]);
   if (act === 'b') {
     await env.STATE.put(`bn:${uid}`, '1');
     await editReviewCard(env, q, `🚫 已拉黑 ${uid}`);
@@ -679,23 +838,69 @@ async function handleReviewCallback(q, env) {
   return answerCallback(env, q.id, '');
 }
 
+async function handleSettingsCallback(q, env) {
+  if (!(await isAdminCallback(env, q))) return answerCallback(env, q.id, '无权限 / not allowed', true);
+  const parts = String(q.data || '').split('|');
+  const act = parts[1];
+  const key = parts[2];
+  if (act === 'c') {
+    const cycle = QUICK_CYCLE[key];
+    if (!cycle) return answerCallback(env, q.id, '未知项', true);
+    const { values } = await currentSettings(env);
+    const i = cycle.indexOf(values[key]);
+    const next = cycle[(i + 1) % cycle.length];
+    await env.STATE.put(`cfg:${key}`, next);
+    values[key] = next;
+    await redrawPanel(env, q.message, await settingsPanel(env, values));
+    return answerCallback(env, q.id, `${SETTABLE_LABEL[key]} → ${next}`);
+  }
+  if (act === 'r') {
+    if (key === '*') {
+      await Promise.all(Object.keys(SETTABLE).map((k) => env.STATE.delete(`cfg:${k}`)));
+    } else if (SETTABLE[key]) {
+      await env.STATE.delete(`cfg:${key}`);
+    } else {
+      return answerCallback(env, q.id, '未知项', true);
+    }
+    await redrawPanel(env, q.message, await configPanel(env));
+    return answerCallback(env, q.id, '↩ 已恢复默认');
+  }
+  return answerCallback(env, q.id, '');
+}
+
+async function handleKeywordCallback(q, env) {
+  if (!(await isAdminCallback(env, q))) return answerCallback(env, q.id, '无权限 / not allowed', true);
+  const idx = Number(String(q.data || '').split('|')[2]);
+  const list = await readJson(env, 'kw', []);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) {
+    return answerCallback(env, q.id, '词表已变化，请重新打开 /delkw', true);
+  }
+  const [removed] = list.splice(idx, 1);
+  await env.STATE.put('kw', JSON.stringify(list));
+  await redrawPanel(env, q.message, await kwPanel(env));
+  return answerCallback(env, q.id, `🗑 已删除: ${removed}`);
+}
+
 async function handleCallback(q, env) {
   const data = String(q.data || '');
   if (data === 'noop') return answerCallback(env, q.id, '');
   if (data.startsWith('v|')) return handleVerifyCallback(q, env);
   if (data.startsWith('r|')) return handleReviewCallback(q, env);
+  if (data.startsWith('s|')) return handleSettingsCallback(q, env);
+  if (data.startsWith('k|')) return handleKeywordCallback(q, env);
   return answerCallback(env, q.id, '');
 }
 
 /* ------------------------------ admin side ------------------------------ */
 
-async function replyTo(env, m, text) {
+async function replyTo(env, m, text, reply_markup) {
   const payload = {
     chat_id: m.chat.id,
     text,
     reply_to_message_id: m.message_id,
     allow_sending_without_reply: true,
   };
+  if (reply_markup) payload.reply_markup = reply_markup;
   if (m.message_thread_id) payload.message_thread_id = m.message_thread_id;
   return tg(env, 'sendMessage', payload);
 }
@@ -724,6 +929,70 @@ async function relayToUser(m, env, uid) {
   if (!res.ok) {
     await replyTo(env, m, `⚠️ 发送给用户 ${uid} 失败: ${res.description || 'unknown'}`);
   }
+}
+
+async function currentSettings(env) {
+  const keys = Object.keys(SETTABLE);
+  const vals = await Promise.all(keys.map((k) => env.STATE.get(`cfg:${k}`).catch(() => null)));
+  const values = {};
+  const overridden = [];
+  keys.forEach((k, i) => {
+    const custom = vals[i] !== null && vals[i] !== undefined;
+    values[k] = custom ? String(vals[i]) : effectiveOf(env, k);
+    if (custom) overridden.push(k);
+  });
+  return { values, overridden };
+}
+
+async function settingsPanel(env, values) {
+  const v = values || (await currentSettings(env)).values;
+  const keys = Object.keys(QUICK_CYCLE);
+  const keyboard = [];
+  for (let i = 0; i < keys.length; i += 2) {
+    keyboard.push(keys.slice(i, i + 2).map((key) => ({
+      text: `${SETTABLE_LABEL[key]}: ${v[key]}`,
+      callback_data: `s|c|${key}`,
+    })));
+  }
+  return {
+    text: '⚙️ 快捷开关（点一下切换，无需输入）\n其他项: /set <KEY> <值> · 查看全部: /config',
+    reply_markup: { inline_keyboard: keyboard },
+  };
+}
+
+async function configPanel(env) {
+  const { values, overridden } = await currentSettings(env);
+  const custom = new Set(overridden);
+  const lines = Object.keys(SETTABLE).map(
+    (k) => `${SETTABLE_LABEL[k]} ${k}: ${values[k] || '(空)'}${custom.has(k) ? ' [KV]' : ''}`
+  );
+  const buttons = [];
+  for (let i = 0; i < overridden.length; i += 2) {
+    buttons.push(overridden.slice(i, i + 2).map((k) => ({
+      text: `↩ ${SETTABLE_LABEL[k]}`,
+      callback_data: `s|r|${k}`,
+    })));
+  }
+  if (overridden.length) buttons.push([{ text: '↩ 恢复全部默认', callback_data: 's|r|*' }]);
+  return {
+    text: `⚙️ 当前配置\n${lines.join('\n')}\n\n在线修改: /set <KEY> <值> · 恢复: /unset <KEY>`,
+    reply_markup: buttons.length ? { inline_keyboard: buttons } : undefined,
+  };
+}
+
+async function kwPanel(env) {
+  const list = await readJson(env, 'kw', []);
+  if (!Array.isArray(list) || !list.length) {
+    return { text: '📝 动态词表为空，用 /addkw <词> 添加', reply_markup: undefined };
+  }
+  const buttons = [];
+  for (let i = 0; i < list.length; i += 2) {
+    buttons.push(list.slice(i, i + 2).map((w, j) => ({
+      text: `🗑 ${i + j + 1}. ${String(w).slice(0, 18)}`,
+      callback_data: `k|d|${i + j}`,
+    })));
+  }
+  return { text: `📝 点按钮删除动态词（共 ${list.length} 条）`, reply_markup: { inline_keyboard: buttons } };
 }
 
 async function handleAdminCommand(m, env) {
@@ -775,13 +1044,14 @@ async function handleAdminCommand(m, env) {
       );
     }
     case 'stats': {
-      const s = (await readJson(env, `st:${todayCST()}`, null)) || { p: 0, r: 0, d: 0, x: {} };
+      const s = (await readJson(env, `st:${todayCST()}`, null)) || { p: 0, r: 0, d: 0, v: 0, f: 0, x: {} };
       const xs = Object.entries(s.x || {}).sort((a, b) => b[1] - a[1]);
       const lines = xs.length ? xs.map(([k, v]) => `${k} ${v}`).join(' · ') : '-';
       return replyTo(
         env,
         m,
-        `📊 今日 (${todayCST()}, UTC+8)\n放行 ${s.p} · 待审 ${s.r} · 拦截 ${s.d}\n拦截原因: ${lines}`
+        `📊 今日 (${todayCST()}, UTC+8)\n放行 ${s.p || 0} · 待审 ${s.r || 0} · 拦截 ${s.d || 0}\n`
+          + `验证引导 ${s.v || 0} · 限流 ${s.f || 0}\n原因: ${lines}`
       );
     }
     case 'addkw': {
@@ -792,23 +1062,61 @@ async function handleAdminCommand(m, env) {
       return replyTo(env, m, `✅ 已添加屏蔽词: ${rest}（共 ${list.length} 条）`);
     }
     case 'delkw': {
-      if (!rest) return replyTo(env, m, '用法: /delkw <关键词>');
       const list = await readJson(env, 'kw', []);
-      const next = list.filter((w) => w !== rest);
-      await env.STATE.put('kw', JSON.stringify(next));
-      return replyTo(env, m, next.length === list.length ? `未找到: ${rest}` : `🗑 已删除: ${rest}（剩 ${next.length} 条）`);
+      if (!rest) {
+        const p = await kwPanel(env);
+        return replyTo(env, m, p.text, p.reply_markup);
+      }
+      let idx = -1;
+      if (/^\d+$/.test(rest)) {
+        idx = Number(rest) - 1;
+        if (idx < 0 || idx >= list.length) return replyTo(env, m, `序号超出范围（共 ${list.length} 条）`);
+      } else {
+        idx = list.indexOf(rest);
+      }
+      if (idx < 0) return replyTo(env, m, `未找到: ${rest}`);
+      const [removed] = list.splice(idx, 1);
+      await env.STATE.put('kw', JSON.stringify(list));
+      return replyTo(env, m, `🗑 已删除: ${removed}（剩 ${list.length} 条）`);
     }
     case 'listkw': {
       const list = await readJson(env, 'kw', []);
       const cache = await readJson(env, 'kwc', null);
       const remote = cache && Array.isArray(cache.words) ? cache.words.length : 0;
-      const envCount = listOf(env.KEYWORDS_LOCAL).length;
-      const shown = list.slice(0, 30).join('、') || '-';
+      const cfg = await loadCfg(env);
+      const shown = list.slice(0, 30).map((w, i) => `${i + 1}. ${w}`).join('\n') || '-';
       return replyTo(
         env,
         m,
-        `本地: ${envCount} 条 · 远程缓存: ${remote} 条 · 已添加: ${list.length} 条\n${shown}${list.length > 30 ? ' …' : ''}`
+        `本地: ${cfg.envKeywords.length} 条 · 远程缓存: ${remote} 条 · 已添加: ${list.length} 条\n`
+          + `${shown}${list.length > 30 ? '\n…' : ''}\n删除: /delkw <序号> 或直接 /delkw`
       );
+    }
+    case 'config': {
+      const p = await configPanel(env);
+      return replyTo(env, m, p.text, p.reply_markup);
+    }
+    case 'set': {
+      if (!rest) {
+        const p = await settingsPanel(env);
+        return replyTo(env, m, p.text, p.reply_markup);
+      }
+      const parts = rest.split(/\s+/);
+      const key = parts[0].toUpperCase();
+      const parsed = parseSetting(key, parts.slice(1).join(' '));
+      if (!parsed.ok) return replyTo(env, m, parsed.msg);
+      await env.STATE.put(`cfg:${key}`, parsed.value);
+      return replyTo(env, m, `✅ ${SETTABLE_LABEL[key]} (${key}) = ${parsed.value}`);
+    }
+    case 'unset': {
+      if (!arg) {
+        const p = await configPanel(env);
+        return replyTo(env, m, p.text, p.reply_markup);
+      }
+      const key = arg.toUpperCase();
+      if (!SETTABLE[key]) return replyTo(env, m, `未知配置项: ${key}`);
+      await env.STATE.delete(`cfg:${key}`);
+      return replyTo(env, m, `↩ ${SETTABLE_LABEL[key]} (${key}) 已恢复默认: ${effectiveOf(env, key) || '(空)'}`);
     }
     case 'id':
       return replyTo(
@@ -822,9 +1130,11 @@ async function handleAdminCommand(m, env) {
       return replyTo(
         env,
         m,
-        '命令（在管理群/话题内或回复用户消息时可用）:\n' +
-          '/ban [uid] /unban [uid] /trust [uid] /reset [uid] /info [uid]\n' +
-          '/stats /addkw <词> /delkw <词> /listkw /id\n' +
+        '命令（uid 可省略：回复用户消息或在其话题内发送即自动识别）:\n' +
+          '/stats /ban /unban /info /trust /reset\n' +
+          '/addkw <词> /delkw [序号] /listkw\n' +
+          '/config /set [KEY 值] /unset [KEY] /id /help\n' +
+          '/set 与 /delkw 不带参数会弹出点按面板，无需输入\n' +
           '回复转发的消息或在其话题内发言 = 直接回复用户'
       );
   }
@@ -897,15 +1207,18 @@ async function ensureWebhook(origin, env) {
 const USER_COMMANDS = [{ command: 'start', description: '开始使用 / Start' }];
 
 const ADMIN_COMMANDS = [
-  { command: 'ban', description: '封禁用户（回复其消息或填 uid）' },
-  { command: 'unban', description: '解除封禁' },
+  { command: 'stats', description: '今日放行 / 待审 / 拦截统计' },
+  { command: 'ban', description: '封禁（回复用户消息即可，免填 uid）' },
+  { command: 'unban', description: '解封（回复用户消息即可）' },
+  { command: 'info', description: '查看用户状态（回复用户消息即可）' },
   { command: 'trust', description: '永久信任，跳过验证' },
   { command: 'reset', description: '重置该用户的验证状态' },
-  { command: 'info', description: '查看用户状态' },
-  { command: 'stats', description: '今日放行 / 待审 / 拦截统计' },
   { command: 'addkw', description: '添加屏蔽词或 re:正则' },
-  { command: 'delkw', description: '删除屏蔽词' },
-  { command: 'listkw', description: '查看词表' },
+  { command: 'delkw', description: '删除屏蔽词（不带参数点选）' },
+  { command: 'listkw', description: '查看词表（带序号）' },
+  { command: 'config', description: '查看当前生效配置' },
+  { command: 'set', description: '开关设置（不带参数点选）' },
+  { command: 'unset', description: '恢复默认设置（不带参数点选）' },
   { command: 'id', description: '回显 chat_id / user_id' },
   { command: 'help', description: '命令列表与用法' },
 ];
@@ -928,7 +1241,7 @@ async function ensureCommands(env) {
   const failed = [userRes, adminRes, btnRes].find((r) => !r.ok);
   if (failed) return `command menu failed: ${failed.description || 'unknown'}`;
   await env.STATE.put('cm', fp);
-  return 'command menu set (admin 11 commands, users /start)';
+  return `command menu set (admin ${ADMIN_COMMANDS.length} commands, users /start)`;
 }
 
 /* ------------------------------ entrypoint ------------------------------ */
