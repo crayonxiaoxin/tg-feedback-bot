@@ -3,7 +3,7 @@
 // Bind a KV namespace as STATE. Everything else is env vars; see README.md.
 
 const API_BASE = 'https://api.telegram.org/bot';
-const BUILD = '2026-12-26-burst';
+const BUILD = '2026-12-27-burst2';
 
 /* ------------------------------ config ------------------------------ */
 
@@ -34,6 +34,10 @@ const SETTABLE = {
   BURST_WINDOW: { kind: 'int', min: 1, max: 10 },
   BURST_LIMIT: { kind: 'int', min: 2, max: 20 },
   BURST_POLICY: { kind: 'enum', values: ['drop', 'review', 'off'] },
+  BURST_MID_WINDOW: { kind: 'int', min: 3, max: 120 },
+  BURST_MID_LIMIT: { kind: 'int', min: 2, max: 50 },
+  BURST_MID_POLICY: { kind: 'enum', values: ['review', 'drop', 'off'] },
+  BURST_RESET_VERIFY: { kind: 'enum', values: ['1', '0'] },
   BURST_NOTIFY: { kind: 'enum', values: ['1', '0'] },
   DUP_THRESHOLD: { kind: 'int', min: 0, max: 100 },
   MEDIA_BLOCK: { kind: 'list' },
@@ -55,6 +59,10 @@ const SETTABLE_LABEL = {
   BURST_WINDOW: '突发窗口(秒)',
   BURST_LIMIT: '突发条数',
   BURST_POLICY: '突发策略',
+  BURST_MID_WINDOW: '中速突发窗口(秒)',
+  BURST_MID_LIMIT: '中速突发条数',
+  BURST_MID_POLICY: '中速突发策略',
+  BURST_RESET_VERIFY: '突发后重置验证',
   BURST_NOTIFY: '突发提示',
   DUP_THRESHOLD: '重复文案阈值',
   MEDIA_BLOCK: '拦截媒体类型',
@@ -74,7 +82,7 @@ const QUICK_CYCLE = {
 
 // Remaining settings, grouped for the interactive /set panel.
 const SETTING_GROUPS = [
-  { id: 'freq', label: '⏱ 验证与频率', keys: ['VERIFY_TTL_DAYS', 'VERIFY_MAX_FAILS', 'VERIFY_LOCK_MIN', 'RATE_LIMIT', 'RATE_WINDOW', 'BURST_WINDOW', 'BURST_LIMIT', 'BURST_POLICY', 'BURST_NOTIFY'] },
+  { id: 'freq', label: '⏱ 验证与频率', keys: ['VERIFY_TTL_DAYS', 'VERIFY_MAX_FAILS', 'VERIFY_LOCK_MIN', 'RATE_LIMIT', 'RATE_WINDOW', 'BURST_WINDOW', 'BURST_LIMIT', 'BURST_POLICY', 'BURST_MID_WINDOW', 'BURST_MID_LIMIT', 'BURST_MID_POLICY', 'BURST_RESET_VERIFY', 'BURST_NOTIFY'] },
   { id: 'link', label: '🔗 链接与媒体', keys: ['LINK_ALLOW', 'MEDIA_BLOCK'] },
   { id: 'list', label: '📝 词表与远程', keys: ['KEYWORDS_LOCAL', 'BLOCKLIST_URL'] },
 ];
@@ -87,6 +95,8 @@ const INT_PRESETS = {
   RATE_WINDOW: [30, 60, 120],
   BURST_WINDOW: [1, 2, 5],
   BURST_LIMIT: [3, 5, 10],
+  BURST_MID_WINDOW: [10, 20, 30],
+  BURST_MID_LIMIT: [4, 6, 10],
   DUP_THRESHOLD: [0, 3, 5, 10],
 };
 
@@ -97,7 +107,9 @@ const CFG_FALLBACK = {
   BLOCK_FORWARD: 'drop', BLOCK_VIA_BOT: '1', LINK_POLICY: 'review',
   RATE_LIMIT: '45', RATE_WINDOW: '60', VERIFY: 'on',
   VERIFY_TTL_DAYS: '30', VERIFY_MAX_FAILS: '3', VERIFY_LOCK_MIN: '60',
-  BURST_WINDOW: '2', BURST_LIMIT: '3', BURST_POLICY: 'drop', BURST_NOTIFY: '1',
+  BURST_WINDOW: '2', BURST_LIMIT: '3', BURST_POLICY: 'drop',
+  BURST_MID_WINDOW: '20', BURST_MID_LIMIT: '6', BURST_MID_POLICY: 'review',
+  BURST_RESET_VERIFY: '1', BURST_NOTIFY: '1',
   DUP_THRESHOLD: '3',
 };
 
@@ -125,6 +137,10 @@ async function loadCfg(env) {
     burstWindow: intOf(effectiveOf(o, 'BURST_WINDOW'), 2),
     burstLimit: intOf(effectiveOf(o, 'BURST_LIMIT'), 3),
     burstPolicy: effectiveOf(o, 'BURST_POLICY').toLowerCase(), // drop | review | off
+    burstMidWindow: intOf(effectiveOf(o, 'BURST_MID_WINDOW'), 20),
+    burstMidLimit: intOf(effectiveOf(o, 'BURST_MID_LIMIT'), 6),
+    burstMidPolicy: effectiveOf(o, 'BURST_MID_POLICY').toLowerCase(), // review | drop | off
+    burstResetVerify: effectiveOf(o, 'BURST_RESET_VERIFY').toLowerCase() !== '0',
     burstNotify: effectiveOf(o, 'BURST_NOTIFY').toLowerCase() !== '0',
     verify: effectiveOf(o, 'VERIFY').toLowerCase() !== 'off',
     verifyTtlDays: intOf(effectiveOf(o, 'VERIFY_TTL_DAYS'), 30),
@@ -447,34 +463,54 @@ async function checkRate(env, uid, cfg) {
   return { limited: false, firstWarn: false };
 }
 
-// Burst detection: several messages from the same user within a couple of seconds
-// is almost always scripted mass-messaging, even after passing the captcha.
-async function burstHit(env, uid, cfg, m) {
-  if (cfg.burstPolicy === 'off') return false;
+// Sliding-window hit: true when the arriving message is the Nth within winSec.
+async function burstWindowHit(env, key, winSec, limit) {
   const now = Date.now();
-  const win = Math.max(1, cfg.burstWindow) * 1000;
-  const key = `bs:${uid}`;
+  const win = Math.max(1, winSec) * 1000;
   let d = await readJson(env, key, null);
   if (!d || typeof d !== 'object' || !Array.isArray(d.t)) d = { t: [] };
   d.t = d.t.filter((ts) => now - ts < win);
-  const hit = d.t.length + 1 >= cfg.burstLimit; // the arriving message is the Nth within the window
+  const hit = d.t.length + 1 >= limit;
   d.t.push(now);
-  await env.STATE.put(key, JSON.stringify(d), { expirationTtl: Math.max(30, cfg.burstWindow + 5) });
-  if (!hit) return false;
-  if (cfg.burstPolicy === 'drop' && cfg.burstNotify) {
-    const warnKey = `bsw:${uid}`;
-    if ((await env.STATE.get(warnKey)) === null) {
-      await env.STATE.put(warnKey, '1', { expirationTtl: 60 });
-      const payload = {
-        chat_id: uid,
-        text: '⏳ 发送太快了，请稍后再试。\n⏳ Slow down a bit.',
-        allow_sending_without_reply: true,
-      };
-      if (m && m.message_id) payload.reply_to_message_id = m.message_id;
-      await tg(env, 'sendMessage', payload);
-    }
+  await env.STATE.put(key, JSON.stringify(d), { expirationTtl: Math.max(30, winSec + 5) });
+  return hit;
+}
+
+async function burstNotify(env, uid, m) {
+  const warnKey = `bsw:${uid}`;
+  if ((await env.STATE.get(warnKey)) !== null) return;
+  await env.STATE.put(warnKey, '1', { expirationTtl: 60 });
+  const payload = {
+    chat_id: uid,
+    text: '⏳ 发送太快了，请稍后再试。\n⏳ Slow down a bit.',
+    allow_sending_without_reply: true,
+  };
+  if (m && m.message_id) payload.reply_to_message_id = m.message_id;
+  await tg(env, 'sendMessage', payload);
+}
+
+// Two sliding windows: a short sharp burst (default 2s/3) and a slower sustained
+// burst (default 20s/6) that catches scripts pacing messages just above the short
+// window. A hard burst drop can also invalidate the captcha verification.
+// Returns null or { action: 'drop' | 'review', reason: 'burst' | 'burst_mid' }.
+async function burstHit(env, uid, cfg, m) {
+  const shortOn = cfg.burstPolicy !== 'off';
+  const midOn = cfg.burstMidPolicy !== 'off';
+  if (!shortOn && !midOn) return null;
+  const short = shortOn && (await burstWindowHit(env, `bs:${uid}`, cfg.burstWindow, cfg.burstLimit));
+  const mid = midOn && (await burstWindowHit(env, `bm:${uid}`, cfg.burstMidWindow, cfg.burstMidLimit));
+  if (!short && !mid) return null;
+
+  const dropShort = !!(short && cfg.burstPolicy === 'drop');
+  const dropMid = !!(mid && cfg.burstMidPolicy === 'drop');
+  const drop = dropShort || dropMid;
+  const reason = dropShort ? 'burst' : dropMid ? 'burst_mid' : short ? 'burst' : 'burst_mid';
+  if (drop) {
+    if (cfg.burstNotify) await burstNotify(env, uid, m);
+    if (cfg.burstResetVerify) await env.STATE.delete(`v:${uid}`);
+    return { action: 'drop', reason };
   }
-  return true;
+  return { action: 'review', reason };
 }
 
 async function bump(env, action, reason) {
@@ -747,14 +783,15 @@ async function handleUserMessage(m, env) {
     return;
   }
 
-  // layer 6: burst detection (same user sending several messages within seconds)
+  // layer 6: burst detection (short + sustained sliding windows)
   let reason = res.action === 'review' ? res.reason : null;
-  if (await burstHit(env, uid, cfg, m)) {
-    if (cfg.burstPolicy === 'drop') {
-      await bump(env, 'drop', 'burst');
+  const burst = await burstHit(env, uid, cfg, m);
+  if (burst) {
+    if (burst.action === 'drop') {
+      await bump(env, 'drop', burst.reason);
       return;
     }
-    reason = 'burst';
+    reason = burst.reason;
   }
 
   // layer 7: duplicate text across distinct users
@@ -781,6 +818,11 @@ async function handleVerifyCallback(q, env) {
   const uid = Number(parts[1]);
   const idx = Number(parts[2]);
   const tok = parts[3];
+  // Banned users must not be able to revive an old challenge (or trigger pd: auto-delivery).
+  if (await env.STATE.get(`bn:${uid}`)) {
+    await env.STATE.delete(`pd:${uid}`);
+    return answerCallback(env, q.id, '', true);
+  }
   if (!q.from || q.from.id !== uid) {
     return answerCallback(env, q.id, '这个验证不是发给你的 / Not for you');
   }
@@ -895,13 +937,25 @@ async function redrawPanel(env, msg, panel) {
   });
 }
 
+// Banning clears any active verification / pending delivery so a stale challenge
+// button can never bypass the ban.
+async function banUser(env, uid) {
+  await Promise.all([
+    env.STATE.put(`bn:${uid}`, '1'),
+    env.STATE.delete(`v:${uid}`),
+    env.STATE.delete(`tr:${uid}`),
+    env.STATE.delete(`chl:${uid}`),
+    env.STATE.delete(`pd:${uid}`),
+  ]);
+}
+
 async function handleReviewCallback(q, env) {
   if (!(await isAdminCallback(env, q))) return answerCallback(env, q.id, '无权限 / not allowed', true);
   const parts = String(q.data || '').split('|');
   const act = parts[1];
   const uid = Number(parts[2]);
   if (act === 'b') {
-    await env.STATE.put(`bn:${uid}`, '1');
+    await banUser(env, uid);
     await editReviewCard(env, q, `🚫 已拉黑 ${uid}`);
     return answerCallback(env, q.id, '🚫 已拉黑');
   }
@@ -1288,7 +1342,7 @@ async function applyConfirm(env, st) {
 
 async function applyUserAction(env, cmd, uid) {
   if (cmd === 'ban') {
-    await env.STATE.put(`bn:${uid}`, '1');
+    await banUser(env, uid);
     return `🚫 已封禁 ${uid}（静默无视其所有消息）`;
   }
   if (cmd === 'unban') {
@@ -1310,7 +1364,13 @@ async function applyUserAction(env, cmd, uid) {
     env.STATE.get(`un:${uid}`),
     env.STATE.get(`tp:${uid}`),
   ]);
-  const verified = tr ? '永久信任' : vRaw && Number(vRaw) > Date.now() ? `有效至 ${new Date(Number(vRaw)).toISOString().slice(0, 10)}` : '未验证';
+  const verified = ban
+    ? '已封禁（验证不再生效）'
+    : tr
+      ? '永久信任'
+      : vRaw && Number(vRaw) > Date.now()
+        ? `有效至 ${new Date(Number(vRaw)).toISOString().slice(0, 10)}`
+        : '未验证';
   return `👤 ${uid}\n昵称: ${un || '未知'}\n状态: ${ban ? '🚫 已封禁' : '正常'}\n验证: ${verified}\n话题: ${tp || '-'}`;
 }
 

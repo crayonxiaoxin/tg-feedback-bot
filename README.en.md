@@ -28,7 +28,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
 - **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
-- **Testable**: `inspect()` is a pure function; `npm test` runs 25 rule cases plus a 35-step end-to-end smoke test.
+- **Testable**: `inspect()` is a pure function; `npm test` runs 25 rule cases plus a 39-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
 
 ## Features
@@ -83,7 +83,7 @@ All rules producing `drop` are evaluated first (in table order, first hit wins);
 | 5 | Bot origin | message carries `via_bot` | `drop` | `BLOCK_VIA_BOT=1\|0` |
 | 6 | Media kinds | configured blocked kinds (`photo`, `video`, `sticker`, …) | `drop` | `MEDIA_BLOCK` |
 | 7 | Keywords | local + dynamic + remote wordlists after normalization; `re:` entries match raw text | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
-| 8 | Burst messages | same user reaching message `BURST_LIMIT` within `BURST_WINDOW` seconds; applies even after verification; one neutral notice per burst | `drop` | `BURST_WINDOW` / `BURST_LIMIT` / `BURST_POLICY` / `BURST_NOTIFY` |
+| 8 | Burst messages | two sliding windows: short window `BURST_WINDOW` seconds / `BURST_LIMIT` messages (`burst`) and sustained window `BURST_MID_WINDOW` seconds / `BURST_MID_LIMIT` messages (`burst_mid`), catching scripts that pace messages just above the short window; applies even after verification; one neutral notice per hard burst drop, optionally resetting verification | `drop` / `review` | `BURST_WINDOW` / `BURST_LIMIT` / `BURST_POLICY` / `BURST_MID_WINDOW` / `BURST_MID_LIMIT` / `BURST_MID_POLICY` / `BURST_RESET_VERIFY` / `BURST_NOTIFY` |
 | 9 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex; domains/accounts in `LINK_ALLOW` are exempt | `review` | `LINK_POLICY=review\|drop\|off` / `LINK_ALLOW` |
 | 10 | Duplicate text | normalized text ≥ 8 chars already sent by `DUP_THRESHOLD` distinct users; the next distinct sender triggers | `review` | `DUP_THRESHOLD` (`0` disables) |
 | 11 | Pass | nothing matched | `pass` | — |
@@ -261,7 +261,8 @@ No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often
 | Send `代刷联系 @somechannel` (keyword + `@mention` together) | nothing (`kw` hard drop beats `link` review) | `拦截`, reason `kw` |
 | An unverified user sends a plain message, then answers the captcha | only the captcha first; after answering, that first message is auto-delivered | `验证引导`, reason `verify`; delivery counted as `放行` |
 | Send 46+ messages within one minute | from the 46th nothing is relayed; the user gets one `⏳ 发送太快了` | `限流`, reason `rate` |
-| Send 3+ different texts within 2 seconds (verified user) | from the 3rd onwards dropped silently on the admin side; the user gets one `⏳ 发送太快了` replying to the first dropped message | `拦截`, reason `burst` |
+| Send 3+ different texts within 2 seconds (verified user) | from the 3rd onwards dropped silently on the admin side; the user gets one `⏳ 发送太快了` replying to the first dropped message, and verification is reset so the next message triggers a new challenge | `拦截`, reason `burst` |
+| Send 6+ paced messages within 20 seconds (>2s apart) | from the 6th onwards held for review with `⚠️ 待审 · 原因: burst_mid`; set `BURST_MID_POLICY=drop` to drop them and reset verification instead | `待审`, reason `burst_mid` |
 | Several distinct accounts send the same ≥8-char text | after 3 distinct accounts, the 4th goes to review (repeats by the same account don't count) | `待审`, reason `dup` |
 | `/set` (no args) → tap "链接策略" → "📋 全部配置" → "链接策略" → choose `drop` → "↩ 恢复默认" and confirm | one-tap toggle or direct selection; `/config` marks overrides with `[KV]`; deletes / clears / restores all require tapping "✅ 确认" | — |
 | `/addkw` (no args) → send a new word; then repeat and tap "❌ 取消" or send `/cancel` | guided input takes effect immediately; cancel writes nothing | — |
@@ -269,7 +270,7 @@ No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often
 **⑤ Wrap up**
 
 - Logs: Worker → **Logs → Begin log stream** (or `npx wrangler tail`); requests should show up, errors appear as `TG_ERR`, `DELIVER_FAIL`, `HANDLER_ERR`.
-- KV: under **Storage & Databases → KV → STATE** you should find `st:<date>` (daily stats), `v:<uid>` (verification expiry), `un:<uid>` (display name), `mp:<ADMIN_CHAT_ID>:<msg_id>` (or `tu:` / `tp:` in topic mode); `bn:<uid>` appears only after a ban. No message bodies are stored.
+- KV: under **Storage & Databases → KV → STATE** you should find `st:<date>` (daily stats), `v:<uid>` (verification expiry), `un:<uid>` (display name), `mp:<ADMIN_CHAT_ID>:<msg_id>` (or `tu:` / `tp:` in topic mode); `bn:<uid>` appears only after a ban, and `bs:<uid>` / `bm:<uid>` appear when message pacing is detected. No message bodies are stored.
 - Clean up: `/unban <uid>`, `/reset <uid>`, `/delkw 代刷` (confirm first); if you temporarily changed `ADMIN_CHAT_ID`, switch it back and click **Deploy**.
 
 ### 6. Migrating from Livegram
@@ -302,8 +303,12 @@ All variables are set in the Worker under **Settings → Variables and Secrets**
 | `RATE_WINDOW` | `60` | Window length in seconds |
 | `BURST_WINDOW` | `2` | Burst detection window in seconds |
 | `BURST_LIMIT` | `3` | Message index within the burst window that triggers detection (from the 3rd) |
-| `BURST_POLICY` | `drop` | Burst action: `drop` / `review` / `off` |
-| `BURST_NOTIFY` | `1` | Send one neutral notice to the user on `drop` (`0` for silent) |
+| `BURST_POLICY` | `drop` | Short-window burst action: `drop` / `review` / `off` |
+| `BURST_MID_WINDOW` | `20` | Sustained (mid-window) burst window in seconds |
+| `BURST_MID_LIMIT` | `6` | Message index within the sustained window that triggers detection (from the 6th) |
+| `BURST_MID_POLICY` | `review` | Sustained burst action: `review` (reason `burst_mid`) / `drop` / `off` |
+| `BURST_RESET_VERIFY` | `1` | Clear `v:{uid}` on a burst `drop` to force re-verification (`0` to keep) |
+| `BURST_NOTIFY` | `1` | Send one neutral notice to the user on a burst `drop` (`0` for silent) |
 | `VERIFY` | `on` | First-time captcha, `off` disables |
 | `VERIFY_TTL_DAYS` | `30` | Verification validity in days |
 | `VERIFY_MAX_FAILS` | `3` | Wrong answers before lockout |
@@ -332,9 +337,9 @@ Once the Worker URL has been opened, typing `/` in the admin chat shows a menu o
 | Command | Description |
 |---|---|
 | `/stats` | Today's (UTC+8) pass / review / hard-drop counts, separate verification/redirect and rate-limit counters, plus reason distribution |
-| `/ban [uid]` | Ban a user; all their later messages, commands included, are silently ignored; guides for uid if omitted |
-| `/unban [uid]` | Remove the ban |
-| `/info [uid]` | Show nickname, ban state, verification state, bound topic id (`-` in private mode) |
+| `/ban [uid]` | Ban a user; all their later messages, commands included, are silently ignored; also clears verification / permanent trust and pending delivery so a stale challenge cannot bypass the ban; guides for uid if omitted |
+| `/unban [uid]` | Remove the ban (the user must verify again) |
+| `/info [uid]` | Show nickname, ban state, verification state, bound topic id (`-` in private mode; verification shows "banned (no longer effective)" while banned) |
 | `/trust [uid]` | Permanently trust the user, skipping the captcha |
 | `/reset [uid]` | Clear trust and verification so the user solves the captcha again |
 | `/addkw [word]` | No argument guides direct input (multi-line and `re:pattern` supported); with a word appends one entry |
@@ -381,7 +386,7 @@ All state lives in the KV namespace bound as `STATE`:
 | `ask:{chat_id}` | Pending guided input state (command, target key, prompt message id; no message body) | 10 min |
 | `cfm:{chat_id}` | Pending destructive-action confirmation with content digest (checked on confirm) | 2 min |
 | `rl:{uid}` | Rate-limit window counter | ~2 minutes |
-| `bs:{uid}` / `bsw:{uid}` | Recent message timestamps for burst detection / one-notice dedup flag (no body stored) | 30 sec / 1 min |
+| `bs:{uid}` / `bm:{uid}` / `bsw:{uid}` | Short / sustained burst message timestamps / one-notice dedup flag (no body stored) | 30 sec / ~25 sec / 1 min |
 | `kw` / `kwc` | Dynamic keywords / remote wordlist cache | forever / 7 days |
 | `dup:{hash}` | Duplicate-text tracker | 1 day |
 | `st:{YYYY-MM-DD}` | Daily stats | 8 days |
@@ -399,7 +404,7 @@ npm test
 | Suite | Coverage |
 |---|---|
 | `tests/run.mjs` | 25 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, link allowlist, normalization bypasses, keywords and regex, drop-over-review precedence |
-| `tests/smoke.mjs` | 35-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha + auto-delivery → pass → relay → review → reply → ban → split stats → burst detection → dynamic keywords → interactive settings → guided input → destructive-action confirmations |
+| `tests/smoke.mjs` | 39-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha + auto-delivery → pass → relay → review → reply → ban + bypass protection → split stats → dual-window burst and verification reset → dynamic keywords → interactive settings → guided input → destructive-action confirmations |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.
 

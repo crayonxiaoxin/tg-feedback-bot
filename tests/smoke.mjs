@@ -331,9 +331,11 @@ await step('admin plain message in a private console gets a hint, not relayed', 
   assert.match(hint.payload.text, /管理端/);
 });
 
-await step('admin /ban <uid> bans the user', async () => {
+await step('admin /ban <uid> bans the user and clears verification', async () => {
+  await kv.put('v:1001', String(Date.now() + 86400000));
   await post({ message: adminMsg(202, '/ban 1001') });
   assert.equal(await kv.get('bn:1001'), '1');
+  assert.equal(await kv.get('v:1001'), null, 'verification cleared on ban');
   const sent = calls.filter((c) => c.method === 'sendMessage').pop();
   assert.match(sent.payload.text, /已封禁 1001/);
 });
@@ -350,6 +352,8 @@ await step('/unban and /stats work', async () => {
   assert.equal(await kv.get('bn:1001'), null);
   const unbanReply = calls.filter((c) => c.method === 'sendMessage').pop();
   assert.match(unbanReply.payload.text, /已解封/);
+  // Re-verify after ban so the following review-card tests start from a verified user.
+  await kv.put('v:1001', String(Date.now() + 86400000));
   calls = [];
   await post({ message: adminMsg(204, '/stats') });
   const stReply = calls.filter((c) => c.method === 'sendMessage').pop();
@@ -368,6 +372,7 @@ await step('review card [block] button bans the user', async () => {
   calls = [];
   await post(callback('cb-ban', 9001, 'r|b|1001', headerId, Number(ADMIN_CHAT)));
   assert.equal(await kv.get('bn:1001'), '1');
+  assert.equal(await kv.get('v:1001'), null, 'review-card ban clears verification');
   const edit = calls.find((c) => c.method === 'editMessageReplyMarkup');
   assert.ok(edit, 'card edited');
   assert.equal(edit.payload.reply_markup.inline_keyboard[0][0].text, '🚫 已拉黑 1001');
@@ -399,6 +404,7 @@ await step('/addkw, /listkw, /delkw round-trip with confirmation', async () => {
 
 await step('keyword added via /addkw blocks a later message', async () => {
   await post({ message: adminMsg(208, '/unban 1001') });
+  await kv.put('v:1001', String(Date.now() + 86400000));
   await post({ message: adminMsg(209, '/addkw 代刷') });
   calls = [];
   await post({ message: userMsg(16, '专业 代\u200b刷 好评') });
@@ -570,7 +576,7 @@ await step('/set category, all-config, enum select and integer step panels', asy
   await post(callback('cb-all', 9001, 's|m|all', mId, Number(ADMIN_CHAT)));
   const all = calls.find((c) => c.method === 'editMessageText');
   assert.match(all.payload.text, /全部配置/);
-  assert.equal(all.payload.reply_markup.inline_keyboard.flat().filter((b) => b.callback_data.startsWith('s|d|')).length, 18);
+  assert.equal(all.payload.reply_markup.inline_keyboard.flat().filter((b) => b.callback_data.startsWith('s|d|')).length, 22);
 
   calls = [];
   await post(callback('cb-det', 9001, 's|d|LINK_POLICY', mId, Number(ADMIN_CHAT)));
@@ -702,10 +708,13 @@ await step('/unset, /delkw clear-all and manual input require confirmation', asy
 
 await step('burst detection drops 3+ messages in 2s with one neutral notice', async () => {
   await kv.delete('bs:1001');
+  await kv.delete('bm:1001');
   await kv.delete('bsw:1001');
   await kv.delete('rl:1001');
   await kv.delete('cfg:RATE_LIMIT'); // earlier step clamped it to 1
   await kv.delete('bn:1001');
+  await post({ message: adminMsg(266, '/set BURST_MID_POLICY off') });
+  await post({ message: adminMsg(267, '/set BURST_RESET_VERIFY 0') });
   await kv.put('v:1001', String(Date.now() + 86400000));
   await kv.delete(todayKey());
   calls = [];
@@ -756,6 +765,106 @@ await step('burst policy review/off and slow messages', async () => {
   await post({ message: userMsg(318, '三') });
   assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 3, 'off disables burst');
   await post({ message: adminMsg(262, '/set BURST_POLICY drop') });
+  await post({ message: adminMsg(268, '/set BURST_MID_POLICY review') });
+  await post({ message: adminMsg(269, '/set BURST_RESET_VERIFY 1') });
+});
+
+await step('mid-window burst reviews paced messages (avoids 2s short window)', async () => {
+  for (const k of ['bs:1001', 'bm:1001', 'bsw:1001', 'rl:1001', 'bn:1001']) await kv.delete(k);
+  await post({ message: adminMsg(270, '/set BURST_MID_LIMIT 4') });
+  await kv.put('v:1001', String(Date.now() + 86400000));
+  calls = [];
+  for (const t of ['中速一', '中速二', '中速三']) {
+    await kv.delete('bs:1001'); // simulate >2s spacing
+    await post({ message: userMsg(320, t) });
+  }
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 3, 'first 3 relayed');
+  assert.equal(calls.filter((c) => c.method === 'sendMessage').length, 0, 'no review yet');
+  calls = [];
+  await kv.delete('bs:1001');
+  await post({ message: userMsg(323, '中速四') });
+  await kv.delete('bs:1001');
+  await post({ message: userMsg(324, '中速五') });
+  const reviews = calls.filter((c) => c.method === 'sendMessage' && /待审/.test(c.payload.text));
+  assert.equal(reviews.length, 2, '4th and 5th held for review');
+  assert.ok(reviews.every((c) => /原因: <code>burst_mid<\/code>/.test(c.payload.text)));
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 2, 'review cards are still copied with a review label');
+  await post({ message: adminMsg(271, '/set BURST_MID_LIMIT 6') });
+});
+
+await step('mid-window drop sends one notice and resets verification', async () => {
+  for (const k of ['bs:1001', 'bm:1001', 'bsw:1001', 'rl:1001', 'bn:1001', 'chl:1001', 'pd:1001']) await kv.delete(k);
+  await post({ message: adminMsg(272, '/set BURST_MID_LIMIT 4') });
+  await post({ message: adminMsg(273, '/set BURST_MID_POLICY drop') });
+  await kv.put('v:1001', String(Date.now() + 86400000));
+  calls = [];
+  for (const t of ['慢一', '慢二', '慢三']) {
+    await kv.delete('bs:1001');
+    await post({ message: userMsg(330, t) });
+  }
+  assert.equal(await kv.get('v:1001') !== null, true, 'still verified before threshold');
+  calls = [];
+  await kv.delete('bs:1001');
+  await post({ message: userMsg(333, '慢四') });
+  await kv.delete('bs:1001');
+  await post({ message: userMsg(334, '慢五') });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 0, 'dropped');
+  const notices = calls.filter((c) => c.method === 'sendMessage' && /发送太快了/.test(c.payload.text));
+  assert.equal(notices.length, 1, 'single neutral notice');
+  assert.equal(await kv.get('v:1001'), null, 'verification reset on burst drop');
+  calls = [];
+  await kv.delete('bs:1001');
+  await post({ message: userMsg(335, '重置后首条') });
+  assert.ok(calls.some((c) => c.method === 'sendMessage' && /请完成验证/.test(c.payload.text)), 'challenge re-triggered');
+  await post({ message: adminMsg(274, '/set BURST_MID_POLICY review') });
+  await post({ message: adminMsg(275, '/set BURST_MID_LIMIT 6') });
+});
+
+await step('short burst resets verification when BURST_RESET_VERIFY=1', async () => {
+  for (const k of ['bs:1001', 'bm:1001', 'bsw:1001', 'rl:1001', 'bn:1001', 'chl:1001', 'pd:1001']) await kv.delete(k);
+  await kv.put('v:1001', String(Date.now() + 86400000));
+  calls = [];
+  await post({ message: userMsg(340, '快一') });
+  await post({ message: userMsg(341, '快二') });
+  await post({ message: userMsg(342, '快三') });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 2);
+  assert.equal(await kv.get('v:1001'), null, 'verification reset');
+  calls = [];
+  await post({ message: userMsg(343, '快四') });
+  assert.ok(calls.some((c) => c.method === 'sendMessage' && /请完成验证/.test(c.payload.text)), 'challenge re-triggered');
+});
+
+await step('ban cannot be bypassed by a stale verification button, and /info reflects it', async () => {
+  for (const k of ['bn:1001', 'v:1001', 'tr:1001', 'chl:1001', 'pd:1001', 'bs:1001', 'bm:1001', 'rl:1001']) {
+    await kv.delete(k);
+  }
+  calls = [];
+  await post({ message: userMsg(401, '触发验证的首条消息') });
+  const challenge = calls.find((c) => c.method === 'sendMessage' && /请完成验证/.test(c.payload.text));
+  assert.ok(challenge, 'challenge sent');
+  assert.ok(await kv.get('chl:1001'), 'challenge stored');
+  assert.ok(await kv.get('pd:1001'), 'pending message stored');
+  const cbData = challenge.payload.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.match(cbData, /^v\|1001\|/);
+
+  await post({ message: adminMsg(263, '/ban 1001') });
+  assert.equal(await kv.get('pd:1001'), null, 'pending message cleared on ban');
+  assert.equal(await kv.get('chl:1001'), null, 'challenge cleared on ban');
+
+  calls = [];
+  await post(callback('cb-stale-verify', 1001, cbData, challenge.data.result.message_id, 1001));
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 0, 'no message delivered');
+  assert.equal(calls.filter((c) => c.method === 'editMessageText').length, 0, 'challenge not marked passed');
+  assert.equal(await kv.get('v:1001'), null, 'no verification written');
+  const ans = calls.find((c) => c.method === 'answerCallbackQuery');
+  assert.ok(ans && ans.payload.show_alert === true, 'stale callback silently rejected');
+
+  calls = [];
+  await post({ message: adminMsg(264, '/info 1001') });
+  const info = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(info.payload.text, /状态: 🚫 已封禁/);
+  assert.match(info.payload.text, /验证: 已封禁（验证不再生效）/);
+  await post({ message: adminMsg(265, '/unban 1001') });
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);
