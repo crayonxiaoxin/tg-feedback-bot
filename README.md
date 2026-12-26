@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.png" alt="tg-feedback-bot logo" width="140">
+
 # tg-feedback-bot
 
 **运行在 Cloudflare Workers 上的 Telegram 双向私聊机器人，Livegram 的自托管替代品，默认拦截转发广告。**

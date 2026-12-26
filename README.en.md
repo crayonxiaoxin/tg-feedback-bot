@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.png" alt="tg-feedback-bot logo" width="140">
+
 # tg-feedback-bot
 
 **A self-hosted, serverless Telegram two-way chat bot on Cloudflare Workers — a Livegram alternative that blocks forwarded ads by default.**
