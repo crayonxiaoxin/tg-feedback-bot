@@ -7,7 +7,7 @@
 ```bash
 git clone https://github.com/crayonxiaoxin/tg-feedback-bot.git
 cd tg-feedback-bot
-npm test          # 20 条规则单测 + 20 步端到端冒烟
+npm test          # 24 条规则单测 + 20 步端到端冒烟
 ```
 
 修改完规则、词表或判定顺序，请先跑测试；新增规则时同时补充用例。
@@ -20,6 +20,7 @@ npm test          # 20 条规则单测 + 20 步端到端冒烟
 4. **默认动作偏保守**：会造成误杀的新规则默认设为 `review`（可人工放行），而不是无条件 `drop`。
 5. **不写入敏感内容**：KV 与日志中不保存消息正文、token 或用户隐私字段。
 6. **管理命令三处同步**：新增或改名管理命令时，同时更新 `handleAdminCommand()`、`ADMIN_COMMANDS`（命令菜单）与 README 命令表，并在冒烟测试里覆盖。
+7. **drop 优先于 review**：`inspect()` 分两阶段，所有产出 `drop` 的规则先判，全部未命中后才判 `review`；新增软性待审规则时不得抢在硬拦截之前，并补一条优先级用例。
 
 ## 提交规范
 

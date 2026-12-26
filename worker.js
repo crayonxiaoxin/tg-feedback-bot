@@ -158,25 +158,32 @@ function hasLinkEntity(msg) {
 
 /**
  * Pure verdict for layers 1-5. Returns { action: 'pass' | 'review' | 'drop', reason }.
+ * Two phases: every `drop` rule wins over any `review` rule, so a soft "hold for
+ * review" (e.g. LINK_POLICY=review) can never mask a hard block (e.g. a keyword).
+ * Within the same phase, checks run in the order below (cheapest / most certain first).
  * Rate limit, captcha, duplicate check and stats are handled by the caller.
  */
 export function inspect(msg, cfg) {
+  const raw = textOf(msg);
+  const verdicts = [];
+
   // 1. forwarded messages
   if (isForwarded(msg)) {
-    if (cfg.blockForward === 'drop') return { action: 'drop', reason: 'forward' };
-    if (cfg.blockForward === 'review') return { action: 'review', reason: 'forward' };
+    if (cfg.blockForward === 'drop') verdicts.push({ action: 'drop', reason: 'forward' });
+    else if (cfg.blockForward === 'review') verdicts.push({ action: 'review', reason: 'forward' });
   }
   // 2. sent via another bot / inline bot
-  if (cfg.blockViaBot && msg.via_bot) return { action: 'drop', reason: 'via_bot' };
+  if (cfg.blockViaBot && msg.via_bot) verdicts.push({ action: 'drop', reason: 'via_bot' });
   // 3. blocked media kinds
   const kind = mediaKind(msg);
-  if ((cfg.mediaBlock || []).includes(kind)) return { action: 'drop', reason: `media:${kind}` };
+  if ((cfg.mediaBlock || []).includes(kind)) verdicts.push({ action: 'drop', reason: `media:${kind}` });
   // 4. links / mentions / phone numbers
-  const raw = textOf(msg);
   if (cfg.linkPolicy && cfg.linkPolicy !== 'off' && (hasLinkEntity(msg) || LINK_RE.test(raw))) {
-    return cfg.linkPolicy === 'drop'
-      ? { action: 'drop', reason: 'link' }
-      : { action: 'review', reason: 'link' };
+    verdicts.push(
+      cfg.linkPolicy === 'drop'
+        ? { action: 'drop', reason: 'link' }
+        : { action: 'review', reason: 'link' }
+    );
   }
   // 5. keywords (normalized substring, or re: regular expression on raw text)
   if (raw) {
@@ -186,16 +193,24 @@ export function inspect(msg, cfg) {
       if (!kw) continue;
       if (kw.startsWith('re:')) {
         try {
-          if (new RegExp(kw.slice(3), 'i').test(raw)) return { action: 'drop', reason: 'kw' };
+          if (new RegExp(kw.slice(3), 'i').test(raw)) {
+            verdicts.push({ action: 'drop', reason: 'kw' });
+            break;
+          }
         } catch (e) {
           /* invalid regex in a wordlist: skip */
         }
       } else if (n.includes(normalize(kw))) {
-        return { action: 'drop', reason: 'kw' };
+        verdicts.push({ action: 'drop', reason: 'kw' });
+        break;
       }
     }
   }
-  return { action: 'pass', reason: null };
+  return (
+    verdicts.find((v) => v.action === 'drop') ||
+    verdicts.find((v) => v.action === 'review') ||
+    { action: 'pass', reason: null }
+  );
 }
 
 /* ------------------------------ keywords ------------------------------ */

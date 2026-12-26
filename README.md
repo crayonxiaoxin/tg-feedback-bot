@@ -27,7 +27,7 @@
 - **不止拦截转发**：`via_bot`、链接与 `@mention`、归一化关键词、频率限制、算术验证、重复文案共六层兜底。
 - **默认极简部署**：直接用你和机器人的私聊当管理端，不需要建群、不需要关 Group Privacy、不需要开 Topics。
 - **可解释**：每条消息的处置结果都带原因码，`/stats` 直接看当日拦截分布；日志只记原因不存正文。
-- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 20 条规则用例 + 20 步端到端冒烟。
+- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 24 条规则用例 + 20 步端到端冒烟。
 - **自托管、无锁定**：单个 `worker.js`（约 880 行），只依赖 Cloudflare KV，MIT 许可。
 
 ## 目录
@@ -75,10 +75,11 @@ flowchart TD
     RATE -- "超限" --> DROP
     RATE -- "正常" --> VER{"已验证?"}
     VER -- "否" --> CH["发送算术验证题"]
-    VER -- "是" --> INSPECT["inspect() 静态规则层<br/>转发 / via_bot / 媒体 / 链接 / 关键词"]
-    INSPECT -- "drop" --> DROP
-    INSPECT -- "review" --> REV["待审卡片<br/>✅ 放行 · 🚫 拉黑"]
-    INSPECT -- "pass" --> DUP{"重复文案?<br/>已有 3 个不同用户发过"}
+    VER -- "是" --> INSPECT["inspect() 阶段一: 所有 drop 规则<br/>转发 / via_bot / 媒体 / 链接(drop) / 关键词"]
+    INSPECT -- "命中 drop" --> DROP
+    INSPECT -- "未命中" --> REVCHECK["inspect() 阶段二: review 规则<br/>转发(review) / 链接(review)"]
+    REVCHECK -- "命中 review" --> REV["待审卡片<br/>✅ 放行 · 🚫 拉黑"]
+    REVCHECK -- "pass" --> DUP{"重复文案?<br/>已有 3 个不同用户发过"}
     DUP -- "是" --> REV
     DUP -- "否" --> PASS["copyMessage 到管理端<br/>私聊 / 私有群 / 私有群话题"]
     PASS --> REPLY["管理员回复"]
@@ -87,7 +88,9 @@ flowchart TD
 
 ### 风控层级
 
-判定按成本从低到高逐层执行，任一层命中即返回，不再继续：
+分两阶段判定：**先执行所有产出 `drop` 的规则**（按表中顺序，命中即返回），全部未命中后才执行产出 `review` 的规则；`review` 永远不会抢在 `drop` 前面。因此一条带链接/ `@mention` 的广告，只要命中关键词就会被直接丢弃，不会因为链接默认待审而漏进待审队列。
+
+例如消息 `专做TG广告代发引流，咨询联系 @Ls1885` 在已添加 `引流` 关键词后：`@Ls1885` 触发 `link` 待审，但关键词触发 `kw` 硬拦截，最终结果为 `drop`（原因 `kw`）。
 
 | # | 层级 | 检测内容 | 默认动作 | 开关 |
 |---|---|---|---|---|
@@ -97,8 +100,8 @@ flowchart TD
 | 4 | 转发 | `forward_origin`、`forward_from`、`forward_from_chat`、`forward_sender_name`、`forward_date` | `drop` | `BLOCK_FORWARD=drop\|review\|off` |
 | 5 | 机器人来源 | 消息带 `via_bot`（经内联或第三方 bot 发送） | `drop` | `BLOCK_VIA_BOT=1\|0` |
 | 6 | 媒体 | 命中的媒体类型（`photo`、`video`、`sticker` 等） | `drop` | `MEDIA_BLOCK` |
-| 7 | 链接 | `url` / `text_link` / `mention` / `phone_number` 实体，或域名、`t.me`、`@username` 正则 | `review` | `LINK_POLICY=review\|drop\|off` |
-| 8 | 关键词 | 本地词 + 动态词 + 远程词表，归一化后匹配；`re:` 前缀按正则匹配原文 | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
+| 7 | 关键词 | 本地词 + 动态词 + 远程词表，归一化后匹配；`re:` 前缀按正则匹配原文 | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
+| 8 | 链接 | `url` / `text_link` / `mention` / `phone_number` 实体，或域名、`t.me`、`@username` 正则 | `review` | `LINK_POLICY=review\|drop\|off` |
 | 9 | 重复文案 | 归一化后长度 ≥ 8 的文本，已有 `DUP_THRESHOLD` 个不同用户发过时，下一个不同用户发送即触发 | `review` | `DUP_THRESHOLD`（`0` 关闭） |
 | 10 | 放行 | 以上均未命中 | `pass` | — |
 
@@ -273,6 +276,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | 发 `看看 https://example.com` | 管理端先出现 `⚠️ 待审 · 原因: link` 卡片（✅ 放行 / 🚫 拉黑），下面紧跟原消息 | `待审` 原因 `link` |
 | 点 ✅ 放行 / 🚫 拉黑 | 卡片变成 `✅ 已放行 <uid>` / `🚫 已拉黑 <uid>`；拉黑后该用户发什么都无反应 | 拉黑后 `拦截` 原因 `banned` |
 | 管理端发 `/addkw 代刷`，用户发 `专业代刷`（在“代”和“刷”之间插一个零宽字符再发） | 无反应（先归一化再匹配） | `拦截` 原因 `kw` |
+| 用户发 `代刷联系 @somechannel`（同时含关键词和 `@mention`） | 无反应（`kw` 硬拦截优先于 `link` 待审） | `拦截` 原因 `kw` |
 | 未验证用户发普通消息 | 只有验证题，不转发 | `拦截` 原因 `verify` |
 | 1 分钟内连发 46 条以上 | 第 46 条起不再转发，用户只收到一次 `⏳ 发送太快了` | `拦截` 原因 `rate` |
 | 多个不同账号发同一段 ≥8 字文案 | 已有 3 个不同账号发过后，第 4 个进待审（同一人重复发不计数） | `待审` 原因 `dup` |
@@ -392,7 +396,7 @@ npm test
 
 | 测试 | 内容 |
 |---|---|
-| `tests/run.mjs` | 20 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、归一化绕过、关键词与正则、层级优先级 |
+| `tests/run.mjs` | 24 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、归一化绕过、关键词与正则、drop 优先于 review 的层级优先级 |
 | `tests/smoke.mjs` | 20 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计 → 动态词表」完整链路 |
 
 修改规则、词表或判定顺序时请先跑一遍测试。新增规则建议同时补充用例，并保持 `inspect()` 无副作用。

@@ -57,17 +57,20 @@ flowchart TD
     RATE -- "exceeded" --> DROP
     RATE -- "ok" --> VER{"Verified?"}
     VER -- "no" --> CH["Send arithmetic captcha"]
-    VER -- "yes" --> INSPECT["inspect() static layers<br/>forward / via_bot / media / links / keywords"]
+    VER -- "yes" --> INSPECT["inspect() phase 1: all drop rules<br/>forward / via_bot / media / links(drop) / keywords"]
     INSPECT -- "drop" --> DROP
-    INSPECT -- "review" --> REV["Review card<br/>Allow / Ban"]
-    INSPECT -- "pass" --> DUP{"Duplicate text?<br/>already sent by 3 distinct users"}
+    INSPECT -- "none" --> REVCHECK["inspect() phase 2: review rules<br/>forward(review) / links(review)"]
+    REVCHECK -- "review" --> REV["Review card<br/>Allow / Ban"]
+    REVCHECK -- "pass" --> DUP{"Duplicate text?<br/>already sent by 3 distinct users"}
     DUP -- "yes" --> REV
     DUP -- "no" --> PASS["copyMessage to admin side<br/>private chat / private group / group topic"]
     PASS --> REPLY["Admin replies"]
     REPLY --> BACK["copyMessage back to user"]
 ```
 
-### Filter layers (evaluated in order, first hit wins)
+### Filter layers (two phases, hard drops before soft reviews)
+
+All rules producing `drop` are evaluated first (in table order, first hit wins); only if none match are `review` rules considered. A soft "hold for review" can never mask a hard block — e.g. `专做TG广告代发引流，咨询联系 @Ls1885` is dropped with reason `kw` once `引流` is in the wordlist, even though `@Ls1885` triggers link review.
 
 | # | Layer | Detection | Default | Control |
 |---|---|---|---|---|
@@ -77,8 +80,8 @@ flowchart TD
 | 4 | Forwards | `forward_origin`, `forward_from`, `forward_from_chat`, `forward_sender_name`, `forward_date` | `drop` | `BLOCK_FORWARD=drop\|review\|off` |
 | 5 | Bot origin | message carries `via_bot` | `drop` | `BLOCK_VIA_BOT=1\|0` |
 | 6 | Media kinds | configured blocked kinds (`photo`, `video`, `sticker`, …) | `drop` | `MEDIA_BLOCK` |
-| 7 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex | `review` | `LINK_POLICY=review\|drop\|off` |
-| 8 | Keywords | local + dynamic + remote wordlists after normalization; `re:` entries match raw text | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
+| 7 | Keywords | local + dynamic + remote wordlists after normalization; `re:` entries match raw text | `drop` | `KEYWORDS_LOCAL` / `/addkw` / `BLOCKLIST_URL` |
+| 8 | Links | `url` / `text_link` / `mention` / `phone_number` entities, or domain / `t.me` / `@username` regex | `review` | `LINK_POLICY=review\|drop\|off` |
 | 9 | Duplicate text | normalized text ≥ 8 chars already sent by `DUP_THRESHOLD` distinct users; the next distinct sender triggers | `review` | `DUP_THRESHOLD` (`0` disables) |
 | 10 | Pass | nothing matched | `pass` | — |
 
@@ -252,6 +255,7 @@ No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often
 | Send `看看 https://example.com` | a `⚠️ 待审 · 原因: link` card (✅ 放行 / 🚫 拉黑) followed by the copied message | `待审`, reason `link` |
 | Tap ✅ Allow / 🚫 Ban | card turns into `✅ 已放行 <uid>` / `🚫 已拉黑 <uid>`; a banned user gets no reaction at all | after ban: `拦截`, reason `banned` |
 | `/addkw 代刷` on the admin side, then send `专业代刷` with a zero-width char between `代` and `刷` | nothing (normalized before matching) | `拦截`, reason `kw` |
+| Send `代刷联系 @somechannel` (keyword + `@mention` together) | nothing (`kw` hard drop beats `link` review) | `拦截`, reason `kw` |
 | An unverified user sends a plain message | only the captcha again, nothing relayed | `拦截`, reason `verify` |
 | Send 46+ messages within one minute | from the 46th nothing is relayed; the user gets one `⏳ 发送太快了` | `拦截`, reason `rate` |
 | Several distinct accounts send the same ≥8-char text | after 3 distinct accounts, the 4th goes to review (repeats by the same account don't count) | `待审`, reason `dup` |
@@ -365,7 +369,7 @@ npm test
 
 | Suite | Coverage |
 |---|---|
-| `tests/run.mjs` | 20 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, normalization bypasses, keywords and regex, layer precedence |
+| `tests/run.mjs` | 24 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, normalization bypasses, keywords and regex, drop-over-review precedence |
 | `tests/smoke.mjs` | 20-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha → pass → relay → review → reply → ban → stats → dynamic keywords |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.

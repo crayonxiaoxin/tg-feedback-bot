@@ -133,6 +133,30 @@ check('priority: via_bot beats keyword', () => {
   assert.deepEqual(inspect(m, cfg), { action: 'drop', reason: 'via_bot' });
 });
 
+check('priority: any drop beats any review (keyword vs link review)', () => {
+  const c = { ...cfg, keywords: [...cfg.keywords, '引流'] };
+  const m = base({ text: '专做TG广告代发引流，咨询联系 @Ls1885' });
+  assert.deepEqual(inspect(m, c), { action: 'drop', reason: 'kw' });
+});
+
+check('priority: keyword drop beats forward review', () => {
+  const c = { ...cfg, blockForward: 'review' };
+  const m = base({ text: '加v t.me/spam', forward_origin: fwdOrigin });
+  assert.deepEqual(inspect(m, c), { action: 'drop', reason: 'kw' });
+});
+
+check('priority: link drop beats forward review', () => {
+  const c = { ...cfg, blockForward: 'review', linkPolicy: 'drop' };
+  const m = base({ text: 'see t.me/spam', forward_origin: fwdOrigin });
+  assert.deepEqual(inspect(m, c), { action: 'drop', reason: 'link' });
+});
+
+check('priority: within drop phase, cheaper rule still wins', () => {
+  const c = { ...cfg, linkPolicy: 'drop' };
+  const m = base({ text: '加v t.me/spam' });
+  assert.deepEqual(inspect(m, c), { action: 'drop', reason: 'link' });
+});
+
 check('makeQuestion always yields 4 unique non-negative options', () => {
   for (let i = 0; i < 200; i++) {
     const q = makeQuestion();
