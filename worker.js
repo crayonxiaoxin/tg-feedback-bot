@@ -3,6 +3,7 @@
 // Bind a KV namespace as STATE. Everything else is env vars; see README.md.
 
 const API_BASE = 'https://api.telegram.org/bot';
+const BUILD = '2026-12-26-burst';
 
 /* ------------------------------ config ------------------------------ */
 
@@ -1778,7 +1779,9 @@ export default {
       } catch (e) {
         console.log('SETUP_ERR', (e && e.stack) || e);
       }
-      return new Response(`tg-feedback-bot ok${note ? `\n${note}` : ''}`);
+      return new Response(`tg-feedback-bot ok${note ? `\n${note}` : ''}`, {
+        headers: { 'X-Bot-Build': BUILD },
+      });
     }
     if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
     if (!env.STATE || !env.BOT_TOKEN || !env.ADMIN_CHAT_ID) {
