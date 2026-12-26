@@ -134,7 +134,7 @@ await step('GET health check returns 200, registers the webhook and the command 
   assert.deepEqual(adminScope.payload.scope, { type: 'chat', chat_id: Number(ADMIN_CHAT) });
   assert.deepEqual(
     adminScope.payload.commands.map((c) => c.command),
-    ['stats', 'ban', 'unban', 'info', 'trust', 'reset', 'addkw', 'delkw', 'listkw', 'config', 'set', 'unset', 'id', 'help']
+    ['stats', 'ban', 'unban', 'info', 'trust', 'reset', 'addkw', 'delkw', 'listkw', 'config', 'set', 'id', 'help']
   );
   assert.ok(adminScope.payload.commands.every((c) => c.description && c.description.length <= 256));
 
@@ -381,13 +381,19 @@ await step('non-admin callback is refused', async () => {
   assert.match(ans.payload.text, /not allowed/);
 });
 
-await step('/addkw, /listkw, /delkw round-trip', async () => {
+await step('/addkw, /listkw, /delkw round-trip with confirmation', async () => {
   await post({ message: adminMsg(205, '/addkw 刷单') });
   assert.match(JSON.parse(await kv.get('kw'))[0], /刷单/);
   calls = [];
   await post({ message: adminMsg(206, '/listkw') });
   assert.match(calls.filter((c) => c.method === 'sendMessage').pop().payload.text, /刷单/);
+  calls = [];
   await post({ message: adminMsg(207, '/delkw 刷单') });
+  const card = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(card.payload.text, /确认删除动态词/);
+  assert.equal(JSON.parse(await kv.get('kw')).length, 1, 'not deleted before confirmation');
+  calls = [];
+  await post(callback('cb-delkw-ok', 9001, 'y|ok', card.data.result.message_id, Number(ADMIN_CHAT)));
   assert.deepEqual(JSON.parse(await kv.get('kw')), []);
 });
 
@@ -405,7 +411,7 @@ await step('/set panel and one-tap cycling work', async () => {
   calls = [];
   await post({ message: adminMsg(210, '/set') });
   const panel = calls.filter((c) => c.method === 'sendMessage').pop();
-  assert.match(panel.payload.text, /快捷开关/);
+  assert.match(panel.payload.text, /设置中心/);
   const btn = panel.payload.reply_markup.inline_keyboard.flat().find((b) => b.callback_data === 's|c|LINK_POLICY');
   assert.ok(btn, 'link policy button present');
   assert.match(btn.text, /review/);
@@ -444,13 +450,17 @@ await step('/set with arguments, LINK_ALLOW, /config and /unset', async () => {
 
   calls = [];
   await post(callback('cb-reset', 9001, 's|r|*', 950, Number(ADMIN_CHAT)));
+  const card = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(card.payload.text, /确认恢复全部默认/);
+  assert.equal(await kv.get('cfg:LINK_ALLOW'), 'example.com', 'still present before confirmation');
+  calls = [];
+  await post(callback('cb-reset-ok', 9001, 'y|ok', card.data.result.message_id, Number(ADMIN_CHAT)));
   assert.equal(await kv.get('cfg:LINK_ALLOW'), null);
   assert.equal(await kv.get('cfg:LINK_POLICY'), null);
-  const ans = calls.find((c) => c.method === 'answerCallbackQuery');
-  assert.match(ans.payload.text, /恢复默认/);
+  assert.match(calls.find((c) => c.method === 'editMessageText').payload.text, /已恢复全部默认/);
 });
 
-await step('/delkw panel and button deletion', async () => {
+await step('/delkw panel and confirmed button deletion', async () => {
   await kv.put('kw', JSON.stringify([]));
   await post({ message: adminMsg(215, '/addkw 引流') });
   await post({ message: adminMsg(216, '/addkw 代发') });
@@ -458,12 +468,23 @@ await step('/delkw panel and button deletion', async () => {
   await post({ message: adminMsg(217, '/delkw') });
   const panel = calls.filter((c) => c.method === 'sendMessage').pop();
   assert.match(panel.payload.text, /点按钮删除/);
-  const btn = panel.payload.reply_markup.inline_keyboard.flat().find((b) => b.callback_data === 'k|d|0');
-  assert.ok(btn);
+  const flat = panel.payload.reply_markup.inline_keyboard.flat();
+  assert.ok(flat.some((b) => b.callback_data === 'k|d|0'));
+  assert.ok(flat.some((b) => b.callback_data === 'k|ask'));
+  assert.ok(flat.some((b) => b.callback_data === 'k|clear'));
   calls = [];
   await post(callback('cb-kw', 9001, 'k|d|0', panel.data.result.message_id, Number(ADMIN_CHAT)));
+  const card = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(card.payload.text, /确认删除动态词「引流」/);
+  assert.deepEqual(JSON.parse(await kv.get('kw')), ['引流', '代发'], 'not deleted before confirmation');
+  calls = [];
+  await post(callback('cb-kw-ok', 9001, 'y|ok', card.data.result.message_id, Number(ADMIN_CHAT)));
   assert.deepEqual(JSON.parse(await kv.get('kw')), ['代发']);
+  calls = [];
   await post({ message: adminMsg(218, '/delkw 1') });
+  const card2 = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(card2.payload.text, /确认删除动态词「代发」/);
+  await post(callback('cb-kw-ok2', 9001, 'y|ok', card2.data.result.message_id, Number(ADMIN_CHAT)));
   assert.deepEqual(JSON.parse(await kv.get('kw')), []);
 });
 
@@ -474,6 +495,207 @@ await step('stats separates verification and rate-limit from hard drops', async 
   const txt = calls.filter((c) => c.method === 'sendMessage').pop().payload.text;
   assert.match(txt, /放行 2 · 待审 0 · 拦截 3/);
   assert.match(txt, /验证引导 7 · 限流 4/);
+});
+
+await step('/addkw guided input supports multiple lines and cancel button', async () => {
+  await kv.put('kw', JSON.stringify([]));
+  calls = [];
+  await post({ message: adminMsg(230, '/addkw') });
+  const prompt = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(prompt.payload.text, /请直接发送要添加的关键词/);
+  assert.equal(prompt.payload.reply_markup.inline_keyboard[0][0].callback_data, 'x|c');
+  assert.ok(await kv.get('ask:-100123'));
+
+  calls = [];
+  await post({ message: adminMsg(231, '引流\nre:代发.*推广') });
+  assert.deepEqual(JSON.parse(await kv.get('kw')), ['引流', 're:代发.*推广']);
+  assert.equal(await kv.get('ask:-100123'), null);
+  assert.match(calls.find((c) => c.method === 'editMessageText').payload.text, /已添加 2 条/);
+
+  calls = [];
+  await post({ message: adminMsg(232, '/addkw') });
+  const prompt2 = calls.filter((c) => c.method === 'sendMessage').pop();
+  calls = [];
+  await post(callback('cb-cancel', 9001, 'x|c', prompt2.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('ask:-100123'), null);
+  assert.match(calls.find((c) => c.method === 'editMessageText').payload.text, /已取消/);
+});
+
+await step('/set <KEY> guided input validates and keeps waiting on bad input', async () => {
+  calls = [];
+  await post({ message: adminMsg(233, '/set RATE_LIMIT') });
+  assert.match(calls.filter((c) => c.method === 'sendMessage').pop().payload.text, /范围: 1–1000/);
+  await post({ message: adminMsg(234, 'abc') });
+  assert.match(calls.filter((c) => c.method === 'sendMessage').pop().payload.text, /需为 1–1000/);
+  assert.equal(await kv.get('cfg:RATE_LIMIT'), null);
+  assert.ok(await kv.get('ask:-100123'), 'still waiting after invalid input');
+  await post({ message: adminMsg(235, '60') });
+  assert.equal(await kv.get('cfg:RATE_LIMIT'), '60');
+  assert.equal(await kv.get('ask:-100123'), null);
+
+  await post({ message: adminMsg(236, '/addkw') });
+  await post({ message: adminMsg(237, '/cancel') });
+  assert.equal(await kv.get('ask:-100123'), null);
+});
+
+await step('/ban without target guides for a numeric uid', async () => {
+  calls = [];
+  await post({ message: adminMsg(238, '/ban') });
+  assert.match(calls.filter((c) => c.method === 'sendMessage').pop().payload.text, /数字 uid/);
+  await post({ message: adminMsg(239, '1001') });
+  assert.equal(await kv.get('bn:1001'), '1');
+  assert.equal(await kv.get('ask:-100123'), null);
+  await post({ message: adminMsg(240, '/unban 1001') });
+});
+
+await step('guided input is not relayed to a user inside a user topic', async () => {
+  await post({ message: adminMsg(241, '/addkw') });
+  calls = [];
+  await post({ message: adminMsg(242, '测试关键词', { message_thread_id: 777 }) });
+  assert.equal(calls.filter((c) => c.method === 'copyMessage').length, 0, 'not relayed');
+  assert.ok(JSON.parse(await kv.get('kw')).includes('测试关键词'));
+  await post({ message: adminMsg(243, '/cancel') });
+});
+
+await step('/set category, all-config, enum select and integer step panels', async () => {
+  calls = [];
+  await post({ message: adminMsg(244, '/set') });
+  const main = calls.filter((c) => c.method === 'sendMessage').pop();
+  const mId = main.data.result.message_id;
+  assert.ok(main.payload.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 's|m|all'));
+
+  calls = [];
+  await post(callback('cb-all', 9001, 's|m|all', mId, Number(ADMIN_CHAT)));
+  const all = calls.find((c) => c.method === 'editMessageText');
+  assert.match(all.payload.text, /全部配置/);
+  assert.equal(all.payload.reply_markup.inline_keyboard.flat().filter((b) => b.callback_data.startsWith('s|d|')).length, 14);
+
+  calls = [];
+  await post(callback('cb-det', 9001, 's|d|LINK_POLICY', mId, Number(ADMIN_CHAT)));
+  assert.ok(calls.find((c) => c.method === 'editMessageText').payload.reply_markup.inline_keyboard.flat()
+    .some((b) => b.callback_data === 's|v|LINK_POLICY|off'));
+
+  calls = [];
+  await post(callback('cb-val', 9001, 's|v|LINK_POLICY|off', mId, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:LINK_POLICY'), 'off');
+  assert.match(calls.find((c) => c.method === 'editMessageText').payload.text, /当前: off \[KV 覆盖\]/);
+
+  calls = [];
+  await post(callback('cb-det-int', 9001, 's|d|RATE_LIMIT', mId, Number(ADMIN_CHAT)));
+  assert.ok(calls.find((c) => c.method === 'editMessageText').payload.reply_markup.inline_keyboard.flat()
+    .some((b) => b.callback_data === 's|i|RATE_LIMIT|1'));
+  await post(callback('cb-step', 9001, 's|i|RATE_LIMIT|1', mId, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:RATE_LIMIT'), '61');
+  await post(callback('cb-min', 9001, 's|i|RATE_LIMIT|-1000', mId, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:RATE_LIMIT'), '1', 'clamped to min');
+});
+
+await step('/set list detail supports guided add, confirmed delete and clear', async () => {
+  await kv.put('cfg:LINK_ALLOW', 'example.com, my.site');
+  calls = [];
+  await post({ message: adminMsg(245, '/set') });
+  const mId = calls.filter((c) => c.method === 'sendMessage').pop().data.result.message_id;
+  await post(callback('cb-det-list', 9001, 's|d|LINK_ALLOW', mId, Number(ADMIN_CHAT)));
+  calls = [];
+  await post(callback('cb-add-prompt', 9001, 's|p|LINK_ALLOW', mId, Number(ADMIN_CHAT)));
+  assert.match(calls.filter((c) => c.method === 'sendMessage').pop().payload.text, /链接白名单/);
+  await post({ message: adminMsg(246, 'new.site') });
+  assert.equal(await kv.get('cfg:LINK_ALLOW'), 'new.site');
+  assert.equal(await kv.get('ask:-100123'), null);
+
+  calls = [];
+  await post({ message: adminMsg(247, '/set') });
+  const mId2 = calls.filter((c) => c.method === 'sendMessage').pop().data.result.message_id;
+  await post(callback('cb-det-list2', 9001, 's|d|LINK_ALLOW', mId2, Number(ADMIN_CHAT)));
+  calls = [];
+  await post(callback('cb-list-del', 9001, 's|a|LINK_ALLOW|0', mId2, Number(ADMIN_CHAT)));
+  const card = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(card.payload.text, /确认删除「链接白名单」/);
+  assert.equal(await kv.get('cfg:LINK_ALLOW'), 'new.site', 'unchanged before confirmation');
+  calls = [];
+  await post(callback('cb-list-del-ok', 9001, 'y|ok', card.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:LINK_ALLOW'), '');
+
+  await kv.put('cfg:LINK_ALLOW', 'a.com,b.com');
+  calls = [];
+  await post({ message: adminMsg(248, '/set') });
+  const mId3 = calls.filter((c) => c.method === 'sendMessage').pop().data.result.message_id;
+  await post(callback('cb-det-list3', 9001, 's|d|LINK_ALLOW', mId3, Number(ADMIN_CHAT)));
+  calls = [];
+  await post(callback('cb-list-clear', 9001, 's|z|LINK_ALLOW', mId3, Number(ADMIN_CHAT)));
+  const card2 = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(card2.payload.text, /确认清空「链接白名单」/);
+  await post(callback('cb-list-clear-ok', 9001, 'y|ok', card2.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:LINK_ALLOW'), '');
+});
+
+await step('confirmation cancel, expiry and stale digest are handled', async () => {
+  await kv.put('kw', JSON.stringify(['甲', '乙']));
+  calls = [];
+  await post({ message: adminMsg(249, '/delkw 甲') });
+  const c1 = calls.filter((c) => c.method === 'sendMessage').pop();
+  calls = [];
+  await post(callback('cb-no', 9001, 'y|no', c1.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.deepEqual(JSON.parse(await kv.get('kw')), ['甲', '乙']);
+  assert.equal(await kv.get('cfm:-100123'), null);
+
+  calls = [];
+  await post({ message: adminMsg(250, '/delkw 甲') });
+  const c2 = calls.filter((c) => c.method === 'sendMessage').pop();
+  const st = JSON.parse(await kv.get('cfm:-100123'));
+  st.exp = Date.now() - 1000;
+  await kv.put('cfm:-100123', JSON.stringify(st));
+  calls = [];
+  await post(callback('cb-exp', 9001, 'y|ok', c2.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.deepEqual(JSON.parse(await kv.get('kw')), ['甲', '乙']);
+  assert.match(calls.find((c) => c.method === 'answerCallbackQuery').payload.text, /已过期/);
+
+  calls = [];
+  await post({ message: adminMsg(251, '/delkw 甲') });
+  const c3 = calls.filter((c) => c.method === 'sendMessage').pop();
+  await kv.put('kw', JSON.stringify(['甲', '乙', '丙']));
+  calls = [];
+  await post(callback('cb-stale', 9001, 'y|ok', c3.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.deepEqual(JSON.parse(await kv.get('kw')), ['甲', '乙', '丙']);
+  assert.match(calls.find((c) => c.method === 'answerCallbackQuery').payload.text, /内容已变化/);
+});
+
+await step('/unset, /delkw clear-all and manual input require confirmation', async () => {
+  await kv.put('cfg:VERIFY', 'off');
+  calls = [];
+  await post({ message: adminMsg(252, '/unset VERIFY') });
+  const c1 = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(c1.payload.text, /确认恢复「算术验证」默认/);
+  assert.equal(await kv.get('cfg:VERIFY'), 'off');
+  await post(callback('cb-unset-ok', 9001, 'y|ok', c1.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.equal(await kv.get('cfg:VERIFY'), null);
+
+  await kv.put('kw', JSON.stringify(['甲', '乙', '丙']));
+  calls = [];
+  await post({ message: adminMsg(253, '/delkw') });
+  const panel = calls.filter((c) => c.method === 'sendMessage').pop();
+  await post(callback('cb-clear', 9001, 'k|clear', panel.data.result.message_id, Number(ADMIN_CHAT)));
+  const c2 = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(c2.payload.text, /确认清空动态词表/);
+  await post(callback('cb-clear-ok', 9001, 'y|ok', c2.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.deepEqual(JSON.parse(await kv.get('kw')), []);
+
+  await post({ message: adminMsg(254, '/addkw 手工删') });
+  calls = [];
+  await post({ message: adminMsg(255, '/delkw') });
+  const panel2 = calls.filter((c) => c.method === 'sendMessage').pop();
+  await post(callback('cb-ask', 9001, 'k|ask', panel2.data.result.message_id, Number(ADMIN_CHAT)));
+  await post({ message: adminMsg(256, '手工删') });
+  const c3 = calls.filter((c) => c.method === 'sendMessage').pop();
+  assert.match(c3.payload.text, /确认删除动态词「手工删」/);
+  await post(callback('cb-ask-ok', 9001, 'y|ok', c3.data.result.message_id, Number(ADMIN_CHAT)));
+  assert.deepEqual(JSON.parse(await kv.get('kw')), []);
+
+  calls = [];
+  await post(callback('cb-n admin', 5555, 'y|ok', 1, 5555));
+  assert.match(calls.find((c) => c.method === 'answerCallbackQuery').payload.text, /not allowed/);
+  await post(callback('cb-n admin2', 5555, 'x|c', 1, 5555));
+  assert.match(calls.find((c) => c.method === 'answerCallbackQuery').payload.text, /not allowed/);
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

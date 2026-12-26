@@ -54,7 +54,7 @@ const SETTABLE_LABEL = {
   LINK_ALLOW: '链接白名单',
 };
 
-// One-tap cycling buttons on the /set panel (no typing needed).
+// One-tap cycling buttons on the /set main panel (no typing needed).
 const QUICK_CYCLE = {
   LINK_POLICY: ['review', 'drop', 'off'],
   BLOCK_FORWARD: ['drop', 'review', 'off'],
@@ -62,6 +62,25 @@ const QUICK_CYCLE = {
   BLOCK_VIA_BOT: ['1', '0'],
   DUP_THRESHOLD: ['3', '5', '0'],
 };
+
+// Remaining settings, grouped for the interactive /set panel.
+const SETTING_GROUPS = [
+  { id: 'freq', label: '⏱ 验证与频率', keys: ['VERIFY_TTL_DAYS', 'VERIFY_MAX_FAILS', 'VERIFY_LOCK_MIN', 'RATE_LIMIT', 'RATE_WINDOW'] },
+  { id: 'link', label: '🔗 链接与媒体', keys: ['LINK_ALLOW', 'MEDIA_BLOCK'] },
+  { id: 'list', label: '📝 词表与远程', keys: ['KEYWORDS_LOCAL', 'BLOCKLIST_URL'] },
+];
+
+const INT_PRESETS = {
+  VERIFY_TTL_DAYS: [7, 30, 90],
+  VERIFY_MAX_FAILS: [1, 3, 5],
+  VERIFY_LOCK_MIN: [15, 60, 1440],
+  RATE_LIMIT: [20, 45, 60, 100],
+  RATE_WINDOW: [30, 60, 120],
+  DUP_THRESHOLD: [0, 3, 5, 10],
+};
+
+const ASK_TTL = 600; // seconds, guided text input
+const CONFIRM_TTL = 120; // seconds, destructive-action confirmation
 
 const CFG_FALLBACK = {
   BLOCK_FORWARD: 'drop', BLOCK_VIA_BOT: '1', LINK_POLICY: 'review',
@@ -843,10 +862,13 @@ async function handleSettingsCallback(q, env) {
   const parts = String(q.data || '').split('|');
   const act = parts[1];
   const key = parts[2];
+  const chatId = q.message.chat.id;
+  const { values, overridden } = await currentSettings(env);
+  const custom = new Set(overridden);
+
   if (act === 'c') {
     const cycle = QUICK_CYCLE[key];
     if (!cycle) return answerCallback(env, q.id, '未知项', true);
-    const { values } = await currentSettings(env);
     const i = cycle.indexOf(values[key]);
     const next = cycle[(i + 1) % cycle.length];
     await env.STATE.put(`cfg:${key}`, next);
@@ -854,31 +876,127 @@ async function handleSettingsCallback(q, env) {
     await redrawPanel(env, q.message, await settingsPanel(env, values));
     return answerCallback(env, q.id, `${SETTABLE_LABEL[key]} → ${next}`);
   }
+  if (act === 'm' || act === 'b') {
+    await redrawPanel(env, q.message, await groupPanel(env, key, values));
+    return answerCallback(env, q.id, '');
+  }
+  if (act === 'h') {
+    await redrawPanel(env, q.message, await settingsPanel(env, values));
+    return answerCallback(env, q.id, '');
+  }
+  if (act === 'd') {
+    if (!SETTABLE[key]) return answerCallback(env, q.id, '未知项', true);
+    await redrawPanel(env, q.message, await detailPanel(env, key, values));
+    return answerCallback(env, q.id, '');
+  }
+  if (act === 'v') {
+    const parsed = parseSetting(key, parts.slice(3).join('|'));
+    if (!parsed.ok) return answerCallback(env, q.id, parsed.msg, true);
+    await env.STATE.put(`cfg:${key}`, parsed.value);
+    values[key] = parsed.value;
+    await redrawPanel(env, q.message, await detailPanel(env, key, values));
+    return answerCallback(env, q.id, `${SETTABLE_LABEL[key]} → ${parsed.value}`);
+  }
+  if (act === 'i') {
+    const spec = SETTABLE[key];
+    if (!spec || spec.kind !== 'int') return answerCallback(env, q.id, '未知项', true);
+    const step = Number(parts[3]);
+    if (!Number.isFinite(step)) return answerCallback(env, q.id, '非法步进', true);
+    const next = Math.max(spec.min, Math.min(spec.max, intOf(values[key], spec.min) + step));
+    await env.STATE.put(`cfg:${key}`, String(next));
+    values[key] = String(next);
+    await redrawPanel(env, q.message, await detailPanel(env, key, values));
+    return answerCallback(env, q.id, `${SETTABLE_LABEL[key]} → ${next}`);
+  }
+  if (act === 'p') {
+    if (!SETTABLE[key]) return answerCallback(env, q.id, '未知项', true);
+    await issueAsk(env, chatId, { kind: 'set', key });
+    return answerCallback(env, q.id, '请直接发送内容');
+  }
+  if (act === 'a') {
+    const items = listOf(values[key]);
+    const idx = Number(parts[3]);
+    if (!SETTABLE[key] || !Number.isInteger(idx) || idx < 0 || idx >= items.length) {
+      return answerCallback(env, q.id, '内容已变化，请重新打开', true);
+    }
+    const res = await issueConfirm(env, chatId, { act: 'list_del', key, idx, val: items[idx] });
+    return answerCallback(env, q.id, res.ok ? '请确认' : res.msg, !res.ok);
+  }
+  if (act === 'z') {
+    if (!SETTABLE[key] || !custom.has(key)) return answerCallback(env, q.id, '当前没有可清空的内容', true);
+    const res = await issueConfirm(env, chatId, { act: 'list_clear', key, n: listOf(values[key]).length });
+    return answerCallback(env, q.id, res.ok ? '请确认' : res.msg, !res.ok);
+  }
   if (act === 'r') {
     if (key === '*') {
-      await Promise.all(Object.keys(SETTABLE).map((k) => env.STATE.delete(`cfg:${k}`)));
-    } else if (SETTABLE[key]) {
-      await env.STATE.delete(`cfg:${key}`);
-    } else {
-      return answerCallback(env, q.id, '未知项', true);
+      if (!overridden.length) return answerCallback(env, q.id, '已是全部默认');
+      const res = await issueConfirm(env, chatId, { act: 'cfg_reset_all', n: overridden.length });
+      return answerCallback(env, q.id, res.ok ? '请确认' : res.msg, !res.ok);
     }
-    await redrawPanel(env, q.message, await configPanel(env));
-    return answerCallback(env, q.id, '↩ 已恢复默认');
+    if (!SETTABLE[key]) return answerCallback(env, q.id, '未知项', true);
+    if (!custom.has(key)) return answerCallback(env, q.id, '已是默认');
+    const res = await issueConfirm(env, chatId, { act: 'cfg_reset', key });
+    return answerCallback(env, q.id, res.ok ? '请确认' : res.msg, !res.ok);
   }
   return answerCallback(env, q.id, '');
 }
 
 async function handleKeywordCallback(q, env) {
   if (!(await isAdminCallback(env, q))) return answerCallback(env, q.id, '无权限 / not allowed', true);
-  const idx = Number(String(q.data || '').split('|')[2]);
+  const parts = String(q.data || '').split('|');
+  const act = parts[1];
+  const chatId = q.message.chat.id;
   const list = await readJson(env, 'kw', []);
+  if (act === 'ask') {
+    await issueAsk(env, chatId, { kind: 'delkw' });
+    return answerCallback(env, q.id, '请直接发送序号或关键词');
+  }
+  if (act === 'clear') {
+    if (!Array.isArray(list) || !list.length) return answerCallback(env, q.id, '词表为空', true);
+    const res = await issueConfirm(env, chatId, { act: 'kw_clear', n: list.length });
+    return answerCallback(env, q.id, res.ok ? '请确认' : res.msg, !res.ok);
+  }
+  const idx = Number(parts[2]);
   if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) {
     return answerCallback(env, q.id, '词表已变化，请重新打开 /delkw', true);
   }
-  const [removed] = list.splice(idx, 1);
-  await env.STATE.put('kw', JSON.stringify(list));
-  await redrawPanel(env, q.message, await kwPanel(env));
-  return answerCallback(env, q.id, `🗑 已删除: ${removed}`);
+  const res = await issueConfirm(env, chatId, { act: 'kw_del', idx, val: list[idx] });
+  return answerCallback(env, q.id, res.ok ? '请确认' : res.msg, !res.ok);
+}
+
+async function handleCancelCallback(q, env) {
+  if (!(await isAdminCallback(env, q))) return answerCallback(env, q.id, '无权限 / not allowed', true);
+  const chatId = q.message.chat.id;
+  await Promise.all([clearAsk(env, chatId), clearConfirm(env, chatId)]);
+  await redrawPanel(env, q.message, { text: '已取消', reply_markup: { inline_keyboard: [] } });
+  return answerCallback(env, q.id, '已取消');
+}
+
+async function handleConfirmCallback(q, env) {
+  if (!(await isAdminCallback(env, q))) return answerCallback(env, q.id, '无权限 / not allowed', true);
+  const act = String(q.data || '').split('|')[1];
+  const chatId = q.message.chat.id;
+  if (act === 'no') {
+    await clearConfirm(env, chatId);
+    await redrawPanel(env, q.message, { text: '已取消', reply_markup: { inline_keyboard: [] } });
+    return answerCallback(env, q.id, '已取消');
+  }
+  if (act !== 'ok') return answerCallback(env, q.id, '');
+  const st = await readState(env, cfmKey(chatId), CONFIRM_TTL);
+  if (!st) {
+    await redrawPanel(env, q.message, { text: '⚠️ 确认已过期，请重新操作', reply_markup: { inline_keyboard: [] } });
+    return answerCallback(env, q.id, '已过期', true);
+  }
+  const digest = await confirmDigest(env, st);
+  if (digest === null || digest !== st.digest) {
+    await clearConfirm(env, chatId);
+    await redrawPanel(env, q.message, { text: '⚠️ 内容已变化，请重新操作', reply_markup: { inline_keyboard: [] } });
+    return answerCallback(env, q.id, '内容已变化', true);
+  }
+  await clearConfirm(env, chatId);
+  const msg = await applyConfirm(env, st);
+  await redrawPanel(env, q.message, { text: msg, reply_markup: { inline_keyboard: [] } });
+  return answerCallback(env, q.id, msg);
 }
 
 async function handleCallback(q, env) {
@@ -888,6 +1006,8 @@ async function handleCallback(q, env) {
   if (data.startsWith('r|')) return handleReviewCallback(q, env);
   if (data.startsWith('s|')) return handleSettingsCallback(q, env);
   if (data.startsWith('k|')) return handleKeywordCallback(q, env);
+  if (data.startsWith('x|')) return handleCancelCallback(q, env);
+  if (data.startsWith('y|')) return handleConfirmCallback(q, env);
   return answerCallback(env, q.id, '');
 }
 
@@ -944,20 +1064,348 @@ async function currentSettings(env) {
   return { values, overridden };
 }
 
+/* ---------------------- guided input & confirmations ---------------------- */
+
+const askKey = (chatId) => `ask:${chatId}`;
+const cfmKey = (chatId) => `cfm:${chatId}`;
+
+async function readState(env, key, ttlSec) {
+  const raw = await env.STATE.get(key);
+  if (!raw) return null;
+  let st;
+  try {
+    st = JSON.parse(raw);
+  } catch {
+    await env.STATE.delete(key);
+    return null;
+  }
+  if (!st || !st.exp || st.exp < Date.now()) {
+    await env.STATE.delete(key);
+    return null;
+  }
+  return st;
+}
+
+async function clearAsk(env, chatId) {
+  if ((await env.STATE.get(askKey(chatId))) !== null) await env.STATE.delete(askKey(chatId));
+}
+
+async function clearConfirm(env, chatId) {
+  if ((await env.STATE.get(cfmKey(chatId))) !== null) await env.STATE.delete(cfmKey(chatId));
+}
+
+async function setAsk(env, chatId, st) {
+  await Promise.all([
+    env.STATE.delete(cfmKey(chatId)),
+    env.STATE.put(askKey(chatId), JSON.stringify({ ...st, exp: Date.now() + ASK_TTL * 1000 }), { expirationTtl: ASK_TTL }),
+  ]);
+}
+
+async function setConfirm(env, chatId, st) {
+  await Promise.all([
+    env.STATE.delete(askKey(chatId)),
+    env.STATE.put(cfmKey(chatId), JSON.stringify({ ...st, exp: Date.now() + CONFIRM_TTL * 1000 }), { expirationTtl: CONFIRM_TTL }),
+  ]);
+}
+
+function settingValuesHint(key) {
+  const spec = SETTABLE[key];
+  if (!spec) return '';
+  if (spec.kind === 'enum') return `\n可选: ${spec.values.join(' / ')}`;
+  if (spec.kind === 'int') return `\n范围: ${spec.min}–${spec.max} 的整数`;
+  if (spec.kind === 'url') return '\n需以 http:// 或 https:// 开头';
+  return '\n多项用逗号分隔';
+}
+
+function askPanel(st) {
+  const hints = {
+    addkw: '请直接发送要添加的关键词（支持 re:正则，一行可写多条）',
+    delkw: '请发送要删除的序号或关键词原文',
+    set: `请发送「${SETTABLE_LABEL[st.key] || st.key}」的值`,
+    uid: `请发送要执行 /${st.cmd || 'ban'} 的数字 uid`,
+  };
+  return {
+    text: `✍️ ${hints[st.kind] || '请发送内容'}${st.kind === 'set' ? settingValuesHint(st.key) : ''}\n`
+      + '发送 /cancel 或点下方按钮取消（10 分钟内有效）',
+    reply_markup: { inline_keyboard: [[{ text: '❌ 取消', callback_data: 'x|c' }]] },
+  };
+}
+
+async function issueAsk(env, chatId, st) {
+  await setAsk(env, chatId, { ...st, chat_id: chatId });
+  const p = askPanel(st);
+  const res = await tg(env, 'sendMessage', { chat_id: chatId, text: p.text, reply_markup: p.reply_markup });
+  const mid = res && res.result && res.result.message_id;
+  if (mid) {
+    const cur = await readState(env, askKey(chatId), ASK_TTL);
+    if (cur) await env.STATE.put(askKey(chatId), JSON.stringify({ ...cur, msg_id: mid }));
+  }
+}
+
+async function finishPrompt(env, st, text) {
+  if (!st || !st.msg_id) return;
+  await tg(env, 'editMessageText', {
+    chat_id: st.chat_id,
+    message_id: st.msg_id,
+    text,
+    reply_markup: { inline_keyboard: [] },
+  });
+}
+
+async function confirmDigest(env, st) {
+  if (st.act === 'kw_del' || st.act === 'kw_clear') {
+    return JSON.stringify(await readJson(env, 'kw', []));
+  }
+  if (st.act === 'cfg_reset_all') {
+    const { overridden } = await currentSettings(env);
+    return JSON.stringify(overridden.slice().sort());
+  }
+  if (st.act === 'list_del' || st.act === 'list_clear') {
+    const { values } = await currentSettings(env);
+    return String(values[st.key] || '');
+  }
+  if (st.act === 'cfg_reset') {
+    return String((await env.STATE.get(`cfg:${st.key}`)) ?? '');
+  }
+  return null;
+}
+
+function confirmDescriptor(st) {
+  if (st.act === 'kw_del') return { label: `删除动态词「${st.val}」`, detail: `序号 ${st.idx + 1}` };
+  if (st.act === 'kw_clear') return { label: '清空动态词表', detail: `共 ${st.n} 条` };
+  if (st.act === 'list_del') return { label: `删除「${SETTABLE_LABEL[st.key]}」中的「${st.val}」`, detail: st.key };
+  if (st.act === 'list_clear') return { label: `清空「${SETTABLE_LABEL[st.key]}」`, detail: `共 ${st.n} 项` };
+  if (st.act === 'cfg_reset') return { label: `恢复「${SETTABLE_LABEL[st.key]}」默认`, detail: st.key };
+  if (st.act === 'cfg_reset_all') return { label: '恢复全部默认', detail: `清除 ${st.n} 项在线覆盖` };
+  return { label: '执行操作', detail: '' };
+}
+
+async function issueConfirm(env, chatId, st) {
+  const digest = await confirmDigest(env, st);
+  if (digest === null) return { ok: false, msg: '操作对象不存在或已变化' };
+  await setConfirm(env, chatId, { ...st, digest });
+  const { label, detail } = confirmDescriptor(st);
+  await tg(env, 'sendMessage', {
+    chat_id: chatId,
+    text: `⚠️ 确认${label}？\n${detail}\n\n有效期 ${CONFIRM_TTL} 秒，点确认后执行`,
+    reply_markup: {
+      inline_keyboard: [[
+        { text: '✅ 确认', callback_data: 'y|ok' },
+        { text: '❌ 取消', callback_data: 'y|no' },
+      ]],
+    },
+  });
+  return { ok: true };
+}
+
+async function applyConfirm(env, st) {
+  if (st.act === 'kw_del' || st.act === 'kw_clear') {
+    const list = await readJson(env, 'kw', []);
+    if (st.act === 'kw_clear') {
+      await env.STATE.put('kw', '[]');
+      return '🗑 已清空动态词表';
+    }
+    const [removed] = list.splice(st.idx, 1);
+    await env.STATE.put('kw', JSON.stringify(list));
+    return `🗑 已删除「${removed}」（剩 ${list.length} 条）`;
+  }
+  if (st.act === 'list_del' || st.act === 'list_clear') {
+    const { values } = await currentSettings(env);
+    const items = listOf(values[st.key]);
+    if (st.act === 'list_clear') {
+      await env.STATE.put(`cfg:${st.key}`, '');
+      return `🗑 已清空「${SETTABLE_LABEL[st.key]}」`;
+    }
+    const [removed] = items.splice(st.idx, 1);
+    await env.STATE.put(`cfg:${st.key}`, items.join(','));
+    return `🗑 已删除「${SETTABLE_LABEL[st.key]}」中的「${removed}」`;
+  }
+  if (st.act === 'cfg_reset_all') {
+    await Promise.all(Object.keys(SETTABLE).map((k) => env.STATE.delete(`cfg:${k}`)));
+    return '↩ 已恢复全部默认';
+  }
+  if (st.act === 'cfg_reset') {
+    await env.STATE.delete(`cfg:${st.key}`);
+    return `↩ ${SETTABLE_LABEL[st.key]} (${st.key}) 已恢复默认`;
+  }
+  return '已执行';
+}
+
+async function applyUserAction(env, cmd, uid) {
+  if (cmd === 'ban') {
+    await env.STATE.put(`bn:${uid}`, '1');
+    return `🚫 已封禁 ${uid}（静默无视其所有消息）`;
+  }
+  if (cmd === 'unban') {
+    await env.STATE.delete(`bn:${uid}`);
+    return `✅ 已解封 ${uid}`;
+  }
+  if (cmd === 'trust') {
+    await env.STATE.put(`tr:${uid}`, '1');
+    return `🌟 已永久信任 ${uid}（免验证）`;
+  }
+  if (cmd === 'reset') {
+    await Promise.all([env.STATE.delete(`tr:${uid}`), env.STATE.delete(`v:${uid}`), env.STATE.delete(`chl:${uid}`)]);
+    return `🔄 已重置 ${uid} 的验证状态`;
+  }
+  const [ban, tr, vRaw, un, tp] = await Promise.all([
+    env.STATE.get(`bn:${uid}`),
+    env.STATE.get(`tr:${uid}`),
+    env.STATE.get(`v:${uid}`),
+    env.STATE.get(`un:${uid}`),
+    env.STATE.get(`tp:${uid}`),
+  ]);
+  const verified = tr ? '永久信任' : vRaw && Number(vRaw) > Date.now() ? `有效至 ${new Date(Number(vRaw)).toISOString().slice(0, 10)}` : '未验证';
+  return `👤 ${uid}\n昵称: ${un || '未知'}\n状态: ${ban ? '🚫 已封禁' : '正常'}\n验证: ${verified}\n话题: ${tp || '-'}`;
+}
+
+async function handleAskInput(m, env, st) {
+  const text = String(m.text || '').trim();
+  if (!text) return;
+  if (st.kind === 'addkw') {
+    const words = text.split(/\r\n|\r|\n/).map((s) => s.trim()).filter(Boolean);
+    if (!words.length) return replyTo(env, m, '未识别到关键词，请重发或点取消');
+    const list = await readJson(env, 'kw', []);
+    let added = 0;
+    for (const w of words) {
+      if (!list.includes(w)) {
+        list.push(w);
+        added += 1;
+      }
+    }
+    await env.STATE.put('kw', JSON.stringify(list));
+    await clearAsk(env, m.chat.id);
+    const msg = added ? `✅ 已添加 ${added} 条屏蔽词（共 ${list.length} 条）` : `ℹ️ 关键词已存在（共 ${list.length} 条）`;
+    await finishPrompt(env, st, msg);
+    return replyTo(env, m, msg);
+  }
+  if (st.kind === 'delkw') {
+    const list = await readJson(env, 'kw', []);
+    let idx = -1;
+    if (/^\d+$/.test(text)) idx = Number(text) - 1;
+    else idx = list.indexOf(text);
+    if (idx < 0 || idx >= list.length) {
+      return replyTo(env, m, `未找到或序号超出范围（共 ${list.length} 条），请重发或点取消`);
+    }
+    const res = await issueConfirm(env, m.chat.id, { act: 'kw_del', idx, val: list[idx] });
+    if (!res.ok) return replyTo(env, m, res.msg);
+    return;
+  }
+  if (st.kind === 'set') {
+    const parsed = parseSetting(st.key, text);
+    if (!parsed.ok) return replyTo(env, m, `${parsed.msg}，请重发或点取消`);
+    await env.STATE.put(`cfg:${st.key}`, parsed.value);
+    await clearAsk(env, m.chat.id);
+    const msg = `✅ ${SETTABLE_LABEL[st.key]} (${st.key}) = ${parsed.value}`;
+    await finishPrompt(env, st, msg);
+    return replyTo(env, m, msg);
+  }
+  if (st.kind === 'uid') {
+    if (!/^\d+$/.test(text)) return replyTo(env, m, '请发送数字 uid，或点取消');
+    await clearAsk(env, m.chat.id);
+    const msg = await applyUserAction(env, st.cmd, text);
+    await finishPrompt(env, st, msg);
+    return replyTo(env, m, msg);
+  }
+}
+
+/* ---------------------- interactive setting panels ---------------------- */
+
 async function settingsPanel(env, values) {
   const v = values || (await currentSettings(env)).values;
-  const keys = Object.keys(QUICK_CYCLE);
   const keyboard = [];
-  for (let i = 0; i < keys.length; i += 2) {
-    keyboard.push(keys.slice(i, i + 2).map((key) => ({
+  const quickKeys = Object.keys(QUICK_CYCLE);
+  for (let i = 0; i < quickKeys.length; i += 2) {
+    keyboard.push(quickKeys.slice(i, i + 2).map((key) => ({
       text: `${SETTABLE_LABEL[key]}: ${v[key]}`,
       callback_data: `s|c|${key}`,
     })));
   }
+  keyboard.push([
+    { text: '⏱ 验证与频率 ›', callback_data: 's|m|freq' },
+    { text: '🔗 链接与媒体 ›', callback_data: 's|m|link' },
+  ]);
+  keyboard.push([
+    { text: '📝 词表与远程 ›', callback_data: 's|m|list' },
+    { text: '📋 全部配置', callback_data: 's|m|all' },
+  ]);
+  keyboard.push([{ text: '↩ 恢复全部默认', callback_data: 's|r|*' }]);
   return {
-    text: '⚙️ 快捷开关（点一下切换，无需输入）\n其他项: /set <KEY> <值> · 查看全部: /config',
+    text: '⚙️ 设置中心 · 点选即生效\n常用开关一键切换，其余项进分类查看',
     reply_markup: { inline_keyboard: keyboard },
   };
+}
+
+async function groupPanel(env, groupId, values) {
+  const group = SETTING_GROUPS.find((g) => g.id === groupId);
+  const keys = group
+    ? group.keys
+    : [...Object.keys(QUICK_CYCLE), ...SETTING_GROUPS.flatMap((g) => g.keys)];
+  const { values: v, overridden } = await currentSettings(env);
+  const custom = new Set(overridden);
+  const keyboard = [];
+  for (let i = 0; i < keys.length; i += 2) {
+    keyboard.push(keys.slice(i, i + 2).map((key) => ({
+      text: `${SETTABLE_LABEL[key]}: ${v[key] || '(空)'}${custom.has(key) ? ' *' : ''}`,
+      callback_data: `s|d|${key}`,
+    })));
+  }
+  keyboard.push([{ text: '« 返回设置中心', callback_data: 's|h' }]);
+  return {
+    text: `${group ? group.label : '📋 全部配置'}\n点任意项进入设置（* 表示在线覆盖）`,
+    reply_markup: { inline_keyboard: keyboard },
+  };
+}
+
+async function detailPanel(env, key, values) {
+  const spec = SETTABLE[key];
+  if (!spec) return null;
+  const { values: v, overridden } = await currentSettings(env);
+  const cur = values ? values[key] || '(空)' : v[key] || '(空)';
+  const custom = new Set(overridden);
+  const group = SETTING_GROUPS.find((g) => g.keys.includes(key));
+  const back = group ? `s|b|${group.id}` : 's|h';
+  const title = `${group ? group.label + ' › ' : '⚡ 快捷开关 › '}${SETTABLE_LABEL[key]}`;
+  const header = `${title}\n当前: ${cur}${custom.has(key) ? ' [KV 覆盖]' : ' [默认]'}`;
+  const keyboard = [];
+
+  if (spec.kind === 'enum') {
+    for (let i = 0; i < spec.values.length; i += 2) {
+      keyboard.push(spec.values.slice(i, i + 2).map((x) => ({
+        text: `${x === cur ? '✅ ' : ''}${x}`,
+        callback_data: `s|v|${key}|${x}`,
+      })));
+    }
+  } else if (spec.kind === 'int') {
+    keyboard.push([
+      { text: '−1', callback_data: `s|i|${key}|-1` },
+      { text: cur, callback_data: 'noop' },
+      { text: '+1', callback_data: `s|i|${key}|1` },
+    ]);
+    const presets = (INT_PRESETS[key] || []).filter((n) => n >= spec.min && n <= spec.max);
+    for (let i = 0; i < presets.length; i += 3) {
+      keyboard.push(presets.slice(i, i + 3).map((n) => ({
+        text: `${String(n) === cur ? '✅ ' : ''}${n}`,
+        callback_data: `s|v|${key}|${n}`,
+      })));
+    }
+  } else {
+    const items = listOf(cur);
+    for (let i = 0; i < items.length; i += 2) {
+      keyboard.push(items.slice(i, i + 2).map((it, j) => ({
+        text: `🗑 ${String(it).slice(0, 16)}`,
+        callback_data: `s|a|${key}|${i + j}`,
+      })));
+    }
+    const row = [{ text: '✏️ 输入内容', callback_data: `s|p|${key}` }];
+    if (items.length) row.push({ text: '🗑 清空', callback_data: `s|z|${key}` });
+    keyboard.push(row);
+  }
+  keyboard.push([
+    { text: '↩ 恢复默认', callback_data: `s|r|${key}` },
+    { text: '« 返回', callback_data: back },
+  ]);
+  return { text: header, reply_markup: { inline_keyboard: keyboard } };
 }
 
 async function configPanel(env) {
@@ -983,7 +1431,10 @@ async function configPanel(env) {
 async function kwPanel(env) {
   const list = await readJson(env, 'kw', []);
   if (!Array.isArray(list) || !list.length) {
-    return { text: '📝 动态词表为空，用 /addkw <词> 添加', reply_markup: undefined };
+    return {
+      text: '📝 动态词表为空，可直接发送关键词添加',
+      reply_markup: { inline_keyboard: [[{ text: '✍️ 手动输入', callback_data: 'k|ask' }]] },
+    };
   }
   const buttons = [];
   for (let i = 0; i < list.length; i += 2) {
@@ -992,7 +1443,11 @@ async function kwPanel(env) {
       callback_data: `k|d|${i + j}`,
     })));
   }
-  return { text: `📝 点按钮删除动态词（共 ${list.length} 条）`, reply_markup: { inline_keyboard: buttons } };
+  buttons.push([
+    { text: '✍️ 手动输入', callback_data: 'k|ask' },
+    { text: '🗑 清空全部', callback_data: 'k|clear' },
+  ]);
+  return { text: `📝 点按钮删除动态词（共 ${list.length} 条，删除需确认）`, reply_markup: { inline_keyboard: buttons } };
 }
 
 async function handleAdminCommand(m, env) {
@@ -1009,39 +1464,10 @@ async function handleAdminCommand(m, env) {
     case 'info': {
       const uid = await resolveTarget(m, env, arg);
       if (!uid) {
-        return replyTo(env, m, `用法: /${cmd} <uid>，或回复该用户的消息 / 在其话题内发送`);
+        await issueAsk(env, m.chat.id, { kind: 'uid', cmd });
+        return;
       }
-      if (cmd === 'ban') {
-        await env.STATE.put(`bn:${uid}`, '1');
-        return replyTo(env, m, `🚫 已封禁 ${uid}（静默无视其所有消息）`);
-      }
-      if (cmd === 'unban') {
-        await env.STATE.delete(`bn:${uid}`);
-        return replyTo(env, m, `✅ 已解封 ${uid}`);
-      }
-      if (cmd === 'trust') {
-        await env.STATE.put(`tr:${uid}`, '1');
-        return replyTo(env, m, `🌟 已永久信任 ${uid}（免验证）`);
-      }
-      if (cmd === 'reset') {
-        await env.STATE.delete(`tr:${uid}`);
-        await env.STATE.delete(`v:${uid}`);
-        await env.STATE.delete(`chl:${uid}`);
-        return replyTo(env, m, `🔄 已重置 ${uid} 的验证状态`);
-      }
-      const [ban, tr, vRaw, un, tp] = await Promise.all([
-        env.STATE.get(`bn:${uid}`),
-        env.STATE.get(`tr:${uid}`),
-        env.STATE.get(`v:${uid}`),
-        env.STATE.get(`un:${uid}`),
-        env.STATE.get(`tp:${uid}`),
-      ]);
-      const verified = tr ? '永久信任' : vRaw && Number(vRaw) > Date.now() ? `有效至 ${new Date(Number(vRaw)).toISOString().slice(0, 10)}` : '未验证';
-      return replyTo(
-        env,
-        m,
-        `👤 ${uid}\n昵称: ${un || '未知'}\n状态: ${ban ? '🚫 已封禁' : '正常'}\n验证: ${verified}\n话题: ${tp || '-'}`
-      );
+      return replyTo(env, m, await applyUserAction(env, cmd, uid));
     }
     case 'stats': {
       const s = (await readJson(env, `st:${todayCST()}`, null)) || { p: 0, r: 0, d: 0, v: 0, f: 0, x: {} };
@@ -1055,7 +1481,10 @@ async function handleAdminCommand(m, env) {
       );
     }
     case 'addkw': {
-      if (!rest) return replyTo(env, m, '用法: /addkw <关键词 或 re:正则>');
+      if (!rest) {
+        await issueAsk(env, m.chat.id, { kind: 'addkw' });
+        return;
+      }
       const list = await readJson(env, 'kw', []);
       if (!list.includes(rest)) list.push(rest);
       await env.STATE.put('kw', JSON.stringify(list));
@@ -1075,9 +1504,8 @@ async function handleAdminCommand(m, env) {
         idx = list.indexOf(rest);
       }
       if (idx < 0) return replyTo(env, m, `未找到: ${rest}`);
-      const [removed] = list.splice(idx, 1);
-      await env.STATE.put('kw', JSON.stringify(list));
-      return replyTo(env, m, `🗑 已删除: ${removed}（剩 ${list.length} 条）`);
+      await issueConfirm(env, m.chat.id, { act: 'kw_del', idx, val: list[idx] });
+      return;
     }
     case 'listkw': {
       const list = await readJson(env, 'kw', []);
@@ -1103,7 +1531,13 @@ async function handleAdminCommand(m, env) {
       }
       const parts = rest.split(/\s+/);
       const key = parts[0].toUpperCase();
-      const parsed = parseSetting(key, parts.slice(1).join(' '));
+      if (!SETTABLE[key]) return replyTo(env, m, `未知配置项: ${key}`);
+      const val = parts.slice(1).join(' ');
+      if (!val) {
+        await issueAsk(env, m.chat.id, { kind: 'set', key });
+        return;
+      }
+      const parsed = parseSetting(key, val);
       if (!parsed.ok) return replyTo(env, m, parsed.msg);
       await env.STATE.put(`cfg:${key}`, parsed.value);
       return replyTo(env, m, `✅ ${SETTABLE_LABEL[key]} (${key}) = ${parsed.value}`);
@@ -1115,8 +1549,15 @@ async function handleAdminCommand(m, env) {
       }
       const key = arg.toUpperCase();
       if (!SETTABLE[key]) return replyTo(env, m, `未知配置项: ${key}`);
-      await env.STATE.delete(`cfg:${key}`);
-      return replyTo(env, m, `↩ ${SETTABLE_LABEL[key]} (${key}) 已恢复默认: ${effectiveOf(env, key) || '(空)'}`);
+      if ((await env.STATE.get(`cfg:${key}`)) === null) {
+        return replyTo(env, m, `↩ ${SETTABLE_LABEL[key]} 已是默认`);
+      }
+      await issueConfirm(env, m.chat.id, { act: 'cfg_reset', key });
+      return;
+    }
+    case 'cancel': {
+      await Promise.all([clearAsk(env, m.chat.id), clearConfirm(env, m.chat.id)]);
+      return replyTo(env, m, '已取消');
     }
     case 'id':
       return replyTo(
@@ -1132,9 +1573,10 @@ async function handleAdminCommand(m, env) {
         m,
         '命令（uid 可省略：回复用户消息或在其话题内发送即自动识别）:\n' +
           '/stats /ban /unban /info /trust /reset\n' +
-          '/addkw <词> /delkw [序号] /listkw\n' +
-          '/config /set [KEY 值] /unset [KEY] /id /help\n' +
-          '/set 与 /delkw 不带参数会弹出点按面板，无需输入\n' +
+          '/addkw [词] /delkw [序号] /listkw\n' +
+          '/config /set [KEY 值] /unset [KEY] /cancel /id /help\n' +
+          '/addkw 不带参数直接引导输入；/set 与 /delkw 不带参数弹出点按面板\n' +
+          '删除 / 清空 / 恢复默认需二次确认\n' +
           '回复转发的消息或在其话题内发言 = 直接回复用户'
       );
   }
@@ -1147,7 +1589,14 @@ async function handleAdminMessage(m, env) {
 
   const text = m.text || '';
   if (text.startsWith('/')) {
+    await clearAsk(env, m.chat.id);
     await handleAdminCommand(m, env);
+    return;
+  }
+
+  const ask = await readState(env, askKey(m.chat.id), ASK_TTL);
+  if (ask) {
+    await handleAskInput(m, env, ask);
     return;
   }
 
@@ -1213,12 +1662,11 @@ const ADMIN_COMMANDS = [
   { command: 'info', description: '查看用户状态（回复用户消息即可）' },
   { command: 'trust', description: '永久信任，跳过验证' },
   { command: 'reset', description: '重置该用户的验证状态' },
-  { command: 'addkw', description: '添加屏蔽词或 re:正则' },
+  { command: 'addkw', description: '添加屏蔽词（不带参数直接输入）' },
   { command: 'delkw', description: '删除屏蔽词（不带参数点选）' },
   { command: 'listkw', description: '查看词表（带序号）' },
   { command: 'config', description: '查看当前生效配置' },
-  { command: 'set', description: '开关设置（不带参数点选）' },
-  { command: 'unset', description: '恢复默认设置（不带参数点选）' },
+  { command: 'set', description: '交互式设置中心（点选即生效）' },
   { command: 'id', description: '回显 chat_id / user_id' },
   { command: 'help', description: '命令列表与用法' },
 ];

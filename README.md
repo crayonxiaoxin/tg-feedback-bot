@@ -27,7 +27,7 @@
 - **不止拦截转发**：`via_bot`、链接与 `@mention`、归一化关键词、频率限制、算术验证、重复文案共六层兜底。
 - **默认极简部署**：直接用你和机器人的私聊当管理端，不需要建群、不需要关 Group Privacy、不需要开 Topics。
 - **可解释**：每条消息的处置结果都带原因码，`/stats` 直接看当日拦截分布；日志只记原因不存正文。
-- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 25 条规则用例 + 25 步端到端冒烟。
+- **可测试**：`inspect()` 是纯函数，`npm test` 覆盖 25 条规则用例 + 33 步端到端冒烟。
 - **自托管、无锁定**：单个 `worker.js`（约 880 行），只依赖 Cloudflare KV，MIT 许可。
 
 ## 目录
@@ -59,7 +59,7 @@
 | 入口风控 | 转发消息、`via_bot`、媒体类型开关、链接/提及/手机号、关键词（归一化 + 正则）、频率限制、算术验证、重复文案 |
 | 首次验证 | 本地生成四选一算术题，800ms 内点击判为脚本；答错 3 次锁定 1 小时；通过后 30 天免验证 |
 | 关键词 | `KEYWORDS_LOCAL` 环境变量、`/addkw` 动态词表、`BLOCKLIST_URL` 远程词表（15 分钟懒刷新、KV 缓存 7 天） |
-| 管理命令 | `/stats` `/ban` `/unban` `/info` `/trust` `/reset` `/addkw` `/delkw` `/listkw` `/config` `/set` `/unset` `/id` `/help`；高频开关与删词支持点按面板、免输入；打开 Worker 网址时自动注册命令菜单（管理端 14 条，普通用户仅 `/start`） |
+| 管理命令 | `/stats` `/ban` `/unban` `/info` `/trust` `/reset` `/addkw` `/delkw` `/listkw` `/config` `/set` `/unset` `/id` `/help`；交互式设置中心、引导输入与二次确认，尽量免输入；打开 Worker 网址时自动注册命令菜单（管理端 13 条，普通用户仅 `/start`） |
 | 安全 | 校验 `X-Telegram-Bot-Api-Secret-Token` 请求头；管理员操作仅限 `ADMIN_CHAT_ID`；`ADMIN_IDS` 可细分管理员 |
 | 运行环境 | Cloudflare Workers 免费套餐 + KV，无需服务器、数据库或外部 API |
 
@@ -204,7 +204,7 @@ npx wrangler secret put WEBHOOK_SECRET     # 可用 openssl rand -hex 24 生成
 https://tg-feedback-bot.<your-subdomain>.workers.dev
 ```
 
-- 页面显示 `tg-feedback-bot ok` 和一行 `webhook registered: https://…`：首次打开时它已用 `BOT_TOKEN` 调 `setWebhook`，把当前网址登记为 Webhook，`secret_token` 取 `WEBHOOK_SECRET`，`allowed_updates` 限定为 `message` / `callback_query`。同时还调 `setMyCommands` 注册命令菜单：管理端聊天是 14 条管理命令（并设好菜单按钮），其他用户只看到 `/start`。
+- 页面显示 `tg-feedback-bot ok` 和一行 `webhook registered: https://…`：首次打开时它已用 `BOT_TOKEN` 调 `setWebhook`，把当前网址登记为 Webhook，`secret_token` 取 `WEBHOOK_SECRET`，`allowed_updates` 限定为 `message` / `callback_query`。同时还调 `setMyCommands` 注册命令菜单：管理端聊天是 13 条管理命令（并设好菜单按钮），其他用户只看到 `/start`。
 - 只有一行 `tg-feedback-bot ok`：之前已登记过，且访问地址、Secret、管理员 chat 与命令列表都没变，这次不做任何操作。
 - 出现 `webhook register failed: …` 或 `command menu failed: …`：`BOT_TOKEN` / `WEBHOOK_SECRET` / `ADMIN_CHAT_ID` 有问题，改完点 **Deploy** 后再打开一次。
 
@@ -253,7 +253,7 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `/id` | 回复 `chat_id: …`、`thread_id: -`、`user_id: …`；`chat_id` 必须和 `ADMIN_CHAT_ID` 完全一致 |
 | `/stats` | `📊 今日 (…, UTC+8) 放行 0 · 待审 0 · 拦截 0`（刚部署应为 0） |
 | `/help` | 命令列表 |
-| 输入 `/` | 弹出 14 条管理命令菜单（没看到就重开一次对话） |
+| 输入 `/` | 弹出 13 条管理命令菜单（没看到就重开一次对话） |
 
 三条都没回应（且 ① 全部通过）：`ADMIN_CHAT_ID` 填错（最常见是填成了 bot 的 id，或 uid 前多了 `-`）；方式 B 还可能是没关 Group Privacy。
 
@@ -280,13 +280,14 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | 未验证用户直接发普通消息，再点对答案 | 先只有验证题；答对后这条消息自动补发到管理端（无需重发） | `验证引导` 原因 `verify`，补发计入 `放行` |
 | 1 分钟内连发 46 条以上 | 第 46 条起不再转发，用户只收到一次 `⏳ 发送太快了` | `限流` 原因 `rate` |
 | 多个不同账号发同一段 ≥8 字文案 | 已有 3 个不同账号发过后，第 4 个进待审（同一人重复发不计数） | `待审` 原因 `dup` |
-| 管理端发 `/set`（无参数）→ 点「链接策略」按钮 → 再发 `/config` → 点「恢复全部默认」 | 点一下从 `review` 切到 `drop`；`/config` 显示 `[KV]` 标记；恢复后回到环境变量值 | — |
+| 管理端发 `/set`（无参数）→ 点「链接策略」按钮 → 点「📋 全部配置」→ 点「链接策略」→ 选 `drop` → 点「↩ 恢复默认」并确认 | 一键切换或点选即生效；`/config` 显示 `[KV]` 标记；删除 / 清空 / 恢复默认都需点「✅ 确认」才执行 | — |
+| 管理端发 `/addkw`（无参数）→ 直接发送一个新词；再发一次并点「❌ 取消」或发 `/cancel` | 引导输入直接生效，取消则不写入 | — |
 
 **⑤ 收尾**
 
 - 日志：Worker → **Logs → Begin log stream**（或 `npx wrangler tail`），发消息时应能看到请求；异常会打印 `TG_ERR`、`DELIVER_FAIL`、`HANDLER_ERR`。
 - KV：**Storage & Databases → KV → STATE** 里，跑过消息后应有 `st:<日期>`（当日统计）、`v:<uid>`（验证有效期）、`un:<uid>`（昵称）、`mp:<ADMIN_CHAT_ID>:<msg_id>`（话题模式是 `tu:` / `tp:`）；`bn:<uid>` 只在拉黑后出现。KV 里不存消息正文。
-- 清掉自检痕迹：`/unban <uid>`、`/reset <uid>`、`/delkw 代刷`；临时改过 `ADMIN_CHAT_ID` 记得改回并点 **Deploy**。
+- 清掉自检痕迹：`/unban <uid>`、`/reset <uid>`、`/delkw 代刷`（确认后生效）；临时改过 `ADMIN_CHAT_ID` 记得改回并点 **Deploy**。
 
 ### 6. 从 Livegram 迁移
 
@@ -329,32 +330,36 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 
 最小可用配置：方式 A 只填 `ADMIN_CHAT_ID`、`BOT_TOKEN`、`WEBHOOK_SECRET` 三项即可，其余全部用默认值；方式 B 再加上 `ADMIN_IDS`（限制谁能操作，可选）。想收紧风控就按上表加，例如 `MEDIA_BLOCK = sticker` 禁止贴纸。
 
-**在线覆盖**：上表除 `BOT_TOKEN` / `ADMIN_CHAT_ID` / `WEBHOOK_SECRET` / `ADMIN_IDS` / `TOPICS` 外的风控变量，都可在管理端用 `/set <KEY> <值>` 临时覆盖（写入 KV 的 `cfg:<KEY>`，即时生效、无需重新 Deploy），用 `/unset <KEY>` 恢复环境变量默认值；发 `/set` 不带参数会弹出一键切换的快捷开关面板，发 `/config` 可查看当前全部生效值与来源。
+**在线覆盖**：上表除 `BOT_TOKEN` / `ADMIN_CHAT_ID` / `WEBHOOK_SECRET` / `ADMIN_IDS` / `TOPICS` 外的风控变量，都可在管理端用 `/set` 交互式设置中心点选修改，或用 `/set <KEY> <值>` 精确覆盖（写入 KV 的 `cfg:<KEY>`，即时生效、无需重新 Deploy）；点「↩ 恢复默认」或 `/unset <KEY>` 回到环境变量默认值。发 `/config` 可查看当前全部生效值与来源（带 `[KV]` 标记）。
 
 ## 管理员命令
 
 在管理端（与机器人的私聊，或管理群）中发送。设计原则是**能省就省、能点就不打**：
 
-- `/ban` `/unban` `/info` `/trust` `/reset` 的 `uid` 可省略：**回复该用户的消息**，或在**该用户的话题内**发送（仅方式 B），即自动定位用户。
-- `/set`、`/delkw`、`/unset` **不带参数**会弹出内联按钮面板，点一下就能切换开关或删除词条，无需输入键名或正则。
-- `/stats` `/config` `/listkw` `/id` `/help` 直接发送即可，无需参数；只有 `/addkw <词>` 和 `/set <KEY> <值>` 的精确模式需要输入。
+- `/ban` `/unban` `/info` `/trust` `/reset` 的 `uid` 可省略：**回复该用户的消息**，或在**该用户的话题内**发送（仅方式 B），即自动定位用户；两者都没有时 bot 会引导直接输入数字 uid。
+- `/addkw` **不带参数**会引导直接发送关键词（支持 `re:正则`、一行一条批量添加），不想输就点「❌ 取消」或发 `/cancel`。
+- `/set` **不带参数**打开交互式设置中心：主面板 5 个高频开关一键切换，其余 9 项按分类进入详情页，用单选 / 步进 / 增删点选，全部 14 项都不用记 `KEY`；`/set <KEY>` 只给键名也会引导输入值。
+- `/delkw` **不带参数**弹按钮面板点选删除，另有「✍️ 手动输入」与「🗑 清空全部」。
+- **危险操作二次确认**：删除、清空、恢复默认（含 `/delkw` `/unset` 与面板内按钮）都会先弹确认卡，点「✅ 确认」才执行；120 秒有效，并校验内容未变化，避免误点旧卡片。
+- `/stats` `/config` `/listkw` `/id` `/help` 直接发送即可，无需参数；精确模式 `/addkw <词>` 与 `/set <KEY> <值>` 仍保留。
 
-打开过 Worker 网址后，管理端聊天输入 `/` 会弹出这 14 条命令的菜单（按「观测 → 用户处置 → 词表 → 开关 → 辅助」排序），并出现菜单按钮（Telegram 客户端有缓存，没看到就重开一次该对话）；普通用户的输入提示里只有 `/start`。
+打开过 Worker 网址后，管理端聊天输入 `/` 会弹出这 13 条命令的菜单（按「观测 → 用户处置 → 词表 → 开关 → 辅助」排序），并出现菜单按钮（Telegram 客户端有缓存，没看到就重开一次该对话）；普通用户的输入提示里只有 `/start`。
 
 | 命令 | 说明 |
 |---|---|
 | `/stats` | 当日（UTC+8）放行 / 待审 / 硬拦截数量，验证引导与限流单独计数，附原因分布 |
-| `/ban [uid]` | 封禁用户，之后其所有消息（含命令）静默忽略 |
+| `/ban [uid]` | 封禁用户，之后其所有消息（含命令）静默忽略；省略 uid 时引导输入 |
 | `/unban [uid]` | 解除封禁 |
 | `/info [uid]` | 查看昵称、封禁状态、验证状态、绑定的话题 ID（私聊模式下话题为 `-`） |
 | `/trust [uid]` | 永久信任，跳过验证 |
 | `/reset [uid]` | 清除信任与验证状态，下次需重新答题 |
-| `/addkw <词>` | 向动态词表追加关键词；`/addkw re:正则` 添加正则规则（不区分大小写） |
-| `/delkw [序号]` | 不带参数弹按钮面板点选删除；也可传 `/listkw` 中的序号或完整词 |
+| `/addkw [词]` | 不带参数引导直接输入（支持多行与 `re:正则`）；带参数精确添加一个词 |
+| `/delkw [序号]` | 不带参数弹按钮面板点选删除（含手动输入与清空）；也可传序号或完整词，删除需确认 |
 | `/listkw` | 带序号查看环境变量词数、远程词表缓存条数、动态词表内容 |
-| `/config` | 查看当前全部生效配置与来源（`[KV]` 表示在线覆盖），带「恢复默认」按钮 |
-| `/set [KEY 值]` | 不带参数弹一键切换面板；带参数精确设置任一风控变量 |
-| `/unset [KEY]` | 不带参数弹恢复默认面板；带参数恢复指定项 |
+| `/config` | 查看当前全部生效配置与来源（`[KV]` 表示在线覆盖），带「恢复默认」按钮（需确认） |
+| `/set [KEY 值]` | 不带参数打开交互式设置中心（14 项全分组）；只给 `KEY` 引导输入值；带参数精确设置 |
+| `/unset [KEY]` | 恢复指定项的默认值（需确认）；不带参数等同 `/config`；菜单中已移除，仍可直接输入 |
+| `/cancel` | 取消当前引导输入或待确认操作（也可点「❌ 取消」） |
 | `/id` | 回显当前 `chat_id` / `thread_id` / `user_id`，首次配置时用 |
 | `/help` | 命令列表与用法提示 |
 
@@ -392,6 +397,8 @@ curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 | `pd:{uid}` | 触发验证的那条消息的 `chat_id` / `message_id` / 预检原因（不存正文），答对后自动补发 | 11 分钟 |
 | `vf:{uid}` | 答错计数与锁定时间 | 3 天 |
 | `cfg:{KEY}` | `/set` 在线覆盖的风控变量值，优先于环境变量 | 永久 |
+| `ask:{chat_id}` | 引导输入的待处理状态（命令、目标键、引导消息 ID；不存正文） | 10 分钟 |
+| `cfm:{chat_id}` | 危险操作的待确认状态与内容摘要（点确认时比对，防止误删） | 2 分钟 |
 | `rl:{uid}` | 频率限制窗口计数 | 约 2 分钟 |
 | `kw` / `kwc` | 动态词表 / 远程词表缓存 | 永久 / 7 天 |
 | `dup:{hash}` | 重复文案去重记录 | 1 天 |
@@ -410,7 +417,7 @@ npm test
 | 测试 | 内容 |
 |---|---|
 | `tests/run.mjs` | 25 条 `inspect()` 纯函数用例：普通转发、隐藏来源转发、旧版字段、`via_bot`、媒体类型、链接与提及、链接白名单、归一化绕过、关键词与正则、drop 优先于 review 的层级优先级 |
-| `tests/smoke.mjs` | 25 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证与补发 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计拆分 → 动态词表 → 在线开关面板」完整链路 |
+| `tests/smoke.mjs` | 33 步端到端冒烟：桩掉 Telegram API 与 KV，串起「验证与补发 → 放行 → 转发 → 待审 → 回复 → 封禁 → 统计拆分 → 动态词表 → 交互式设置中心 → 引导输入 → 二次确认」完整链路 |
 
 修改规则、词表或判定顺序时请先跑一遍测试。新增规则建议同时补充用例，并保持 `inspect()` 无副作用。
 

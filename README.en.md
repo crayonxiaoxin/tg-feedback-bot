@@ -26,7 +26,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 - **More than forwards**: `via_bot`, links and mentions, normalized keywords, rate limits, an arithmetic captcha, and duplicate-text detection.
 - **Zero-setup default**: your own private chat with the bot is the admin side — no group, no Group Privacy toggle, no Topics needed.
 - **Explainable**: every disposition carries a stable reason code; `/stats` shows today's distribution.
-- **Testable**: `inspect()` is a pure function; `npm test` runs 25 rule cases plus a 25-step end-to-end smoke test.
+- **Testable**: `inspect()` is a pure function; `npm test` runs 25 rule cases plus a 33-step end-to-end smoke test.
 - **Self-hosted and portable**: one `worker.js` (~880 lines), only Cloudflare KV, MIT licensed.
 
 ## Features
@@ -42,7 +42,7 @@ Livegram relays private messages but has no way to filter forwarded ads, promoti
 | Inbound filtering | Forwards, `via_bot`, blocked media kinds, links/mentions/phones, normalized keywords (plus `re:` regex), rate limit, captcha, duplicate text |
 | First-time captcha | Locally generated 4-choice arithmetic question; clicks under 800ms are rejected; 3 wrong answers lock for 1 hour; verification valid 30 days |
 | Keyword sources | `KEYWORDS_LOCAL` env var, dynamic `/addkw` list, remote `BLOCKLIST_URL` (lazy refresh every 15 min, KV cache 7 days) |
-| Admin commands | `/stats` `/ban` `/unban` `/info` `/trust` `/reset` `/addkw` `/delkw` `/listkw` `/config` `/set` `/unset` `/id` `/help`; frequent switches and keyword deletion use one-tap button panels; opening the Worker URL registers the command menu (14 admin commands for the admin chat, `/start` only for users) |
+| Admin commands | `/stats` `/ban` `/unban` `/info` `/trust` `/reset` `/addkw` `/delkw` `/listkw` `/config` `/set` `/unset` `/id` `/help`; interactive settings, guided input and confirmation for destructive actions; opening the Worker URL registers the command menu (13 admin commands for the admin chat, `/start` only for users) |
 | Security | Validates `X-Telegram-Bot-Api-Secret-Token`; admin actions limited to `ADMIN_CHAT_ID`; optional `ADMIN_IDS` allowlist |
 
 ## How it works
@@ -183,7 +183,7 @@ After deploying and filling in the variables, open the Worker URL in a browser:
 https://tg-feedback-bot.<your-subdomain>.workers.dev
 ```
 
-- The page shows `tg-feedback-bot ok` plus a `webhook registered: https://…` line on the first visit: it called `setWebhook` with `BOT_TOKEN`, registered the current origin, used `WEBHOOK_SECRET` as `secret_token` and limited `allowed_updates` to `message` / `callback_query`. It also calls `setMyCommands` to register the command menu: 14 admin commands for the admin chat (with a commands menu button), `/start` only for everyone else.
+- The page shows `tg-feedback-bot ok` plus a `webhook registered: https://…` line on the first visit: it called `setWebhook` with `BOT_TOKEN`, registered the current origin, used `WEBHOOK_SECRET` as `secret_token` and limited `allowed_updates` to `message` / `callback_query`. It also calls `setMyCommands` to register the command menu: 13 admin commands for the admin chat (with a commands menu button), `/start` only for everyone else.
 - Only `tg-feedback-bot ok`: the webhook, origin, secret, admin chat and command list are all unchanged, so nothing is called this time.
 - `webhook register failed: …` or `command menu failed: …`: `BOT_TOKEN` / `WEBHOOK_SECRET` / `ADMIN_CHAT_ID` is wrong; fix it, click **Deploy** and open the URL again.
 
@@ -259,13 +259,14 @@ No reply to any of them (while ① passes): `ADMIN_CHAT_ID` is wrong (most often
 | An unverified user sends a plain message, then answers the captcha | only the captcha first; after answering, that first message is auto-delivered | `验证引导`, reason `verify`; delivery counted as `放行` |
 | Send 46+ messages within one minute | from the 46th nothing is relayed; the user gets one `⏳ 发送太快了` | `限流`, reason `rate` |
 | Several distinct accounts send the same ≥8-char text | after 3 distinct accounts, the 4th goes to review (repeats by the same account don't count) | `待审`, reason `dup` |
-| `/set` (no args) → tap the "链接策略" button → `/config` → tap "恢复全部默认" | toggles `review` → `drop` in one tap; `/config` marks overrides with `[KV]`; restore returns to env values | — |
+| `/set` (no args) → tap "链接策略" → "📋 全部配置" → "链接策略" → choose `drop` → "↩ 恢复默认" and confirm | one-tap toggle or direct selection; `/config` marks overrides with `[KV]`; deletes / clears / restores all require tapping "✅ 确认" | — |
+| `/addkw` (no args) → send a new word; then repeat and tap "❌ 取消" or send `/cancel` | guided input takes effect immediately; cancel writes nothing | — |
 
 **⑤ Wrap up**
 
 - Logs: Worker → **Logs → Begin log stream** (or `npx wrangler tail`); requests should show up, errors appear as `TG_ERR`, `DELIVER_FAIL`, `HANDLER_ERR`.
 - KV: under **Storage & Databases → KV → STATE** you should find `st:<date>` (daily stats), `v:<uid>` (verification expiry), `un:<uid>` (display name), `mp:<ADMIN_CHAT_ID>:<msg_id>` (or `tu:` / `tp:` in topic mode); `bn:<uid>` appears only after a ban. No message bodies are stored.
-- Clean up: `/unban <uid>`, `/reset <uid>`, `/delkw 代刷`; if you temporarily changed `ADMIN_CHAT_ID`, switch it back and click **Deploy**.
+- Clean up: `/unban <uid>`, `/reset <uid>`, `/delkw 代刷` (confirm first); if you temporarily changed `ADMIN_CHAT_ID`, switch it back and click **Deploy**.
 
 ### 6. Migrating from Livegram
 
@@ -305,32 +306,36 @@ All variables are set in the Worker under **Settings → Variables and Secrets**
 
 Minimal setup: Mode A only needs `ADMIN_CHAT_ID`, `BOT_TOKEN` and `WEBHOOK_SECRET` — everything else can stay on the defaults. Mode B adds `ADMIN_IDS` (optional, restricts who may operate). To tighten filtering, add entries from the table above, e.g. `MEDIA_BLOCK = sticker`.
 
-**Runtime overrides**: every filtering variable above except `BOT_TOKEN` / `ADMIN_CHAT_ID` / `WEBHOOK_SECRET` / `ADMIN_IDS` / `TOPICS` can be overridden at runtime with `/set <KEY> <value>` (stored in KV as `cfg:<KEY>`, effective immediately with no redeploy) and reverted with `/unset <KEY>`. Send `/set` with no arguments for a one-tap toggle panel, or `/config` to see all effective values and their source.
+**Runtime overrides**: every filtering variable above except `BOT_TOKEN` / `ADMIN_CHAT_ID` / `WEBHOOK_SECRET` / `ADMIN_IDS` / `TOPICS` can be overridden at runtime through the interactive `/set` center or with `/set <KEY> <value>` (stored in KV as `cfg:<KEY>`, effective immediately with no redeploy), and reverted with "↩ 恢复默认" or `/unset <KEY>`. Send `/config` to see all effective values and their source (`[KV]` marks overrides).
 
 ## Admin commands
 
 Send them in the admin side (your private chat with the bot, or the admin group). Designed to minimize typing:
 
-- For `/ban` `/unban` `/info` `/trust` `/reset`, omit `uid` by **replying to the user's message** or sending inside **their topic** (Mode B only) — the target is resolved automatically.
-- `/set`, `/delkw` and `/unset` **without arguments** open inline button panels: tap to toggle a switch or delete a keyword, no typing required.
-- `/stats` `/config` `/listkw` `/id` `/help` take no arguments. Only `/addkw <word>` and the explicit `/set <KEY> <value>` form require input.
+- For `/ban` `/unban` `/info` `/trust` `/reset`, omit `uid` by **replying to the user's message** or sending inside **their topic** (Mode B only) — the target is resolved automatically; if neither is available, the bot guides you to send a numeric uid.
+- `/addkw` **without arguments** guides you to type keywords directly (supports `re:正则` and multiple lines, one per line); tap "❌ 取消" or send `/cancel` to abort.
+- `/set` **without arguments** opens an interactive settings center: 5 frequent switches toggle in one tap on the main panel, the other 9 live in category/detail pages with radio buttons, steppers and list editing — no `KEY` names to memorize. `/set <KEY>` also prompts for the value.
+- `/delkw` **without arguments** opens a tap-to-delete panel with "✍️ 手动输入" and "🗑 清空全部".
+- **Confirmation for destructive actions**: deletes, clears and restore-defaults (from `/delkw`, `/unset` or button panels) show a confirmation card first; nothing happens until "✅ 确认" is tapped. Valid for 120 seconds and checked against a content digest so stale cards cannot delete the wrong item.
+- `/stats` `/config` `/listkw` `/id` `/help` take no arguments. The explicit `/addkw <word>` and `/set <KEY> <value>` forms remain available.
 
-Once the Worker URL has been opened, typing `/` in the admin chat shows a menu of these 14 commands (ordered: observe → user actions → wordlists → switches → utilities) along with a menu button (Telegram caches menus client-side — reopen the chat if it does not appear yet); regular users only see `/start` in their input hints.
+Once the Worker URL has been opened, typing `/` in the admin chat shows a menu of these 13 commands (ordered: observe → user actions → wordlists → switches → utilities) along with a menu button (Telegram caches menus client-side — reopen the chat if it does not appear yet); regular users only see `/start` in their input hints.
 
 | Command | Description |
 |---|---|
 | `/stats` | Today's (UTC+8) pass / review / hard-drop counts, separate verification/redirect and rate-limit counters, plus reason distribution |
-| `/ban [uid]` | Ban a user; all their later messages, commands included, are silently ignored |
+| `/ban [uid]` | Ban a user; all their later messages, commands included, are silently ignored; guides for uid if omitted |
 | `/unban [uid]` | Remove the ban |
 | `/info [uid]` | Show nickname, ban state, verification state, bound topic id (`-` in private mode) |
 | `/trust [uid]` | Permanently trust the user, skipping the captcha |
 | `/reset [uid]` | Clear trust and verification so the user solves the captcha again |
-| `/addkw <word>` | Append to the dynamic keyword list; `/addkw re:pattern` adds a regex (case-insensitive) |
-| `/delkw [index]` | No argument opens a tap-to-delete panel; also accepts an index from `/listkw` or the exact word |
+| `/addkw [word]` | No argument guides direct input (multi-line and `re:pattern` supported); with a word appends one entry |
+| `/delkw [index]` | No argument opens a tap-to-delete panel (plus manual input and clear-all); also accepts an index or exact word; deletion requires confirmation |
 | `/listkw` | Numbered view of env keyword count, remote cache size and dynamic list |
-| `/config` | Show all effective settings and their source (`[KV]` = runtime override), with restore-default buttons |
-| `/set [KEY value]` | No argument opens a one-tap toggle panel; with arguments sets any filtering variable precisely |
-| `/unset [KEY]` | No argument opens a restore-default panel; with arguments reverts one key |
+| `/config` | Show all effective settings and their source (`[KV]` = runtime override), with restore-default buttons (confirmed) |
+| `/set [KEY value]` | No argument opens the interactive settings center (all 14 items grouped); `KEY` alone guides input; with value sets a variable precisely |
+| `/unset [KEY]` | Restore one key to default (confirmed); no argument behaves like `/config`; removed from the menu but still usable |
+| `/cancel` | Cancel the current guided input or pending confirmation (also available as a "❌ 取消" button) |
 | `/id` | Echo `chat_id` / `thread_id` / `user_id` for initial setup |
 | `/help` | Command reference |
 
@@ -365,6 +370,8 @@ All state lives in the KV namespace bound as `STATE`:
 | `pd:{uid}` | `chat_id` / `message_id` / pre-check reason of the message that triggered the captcha (no body stored); auto-delivered on success | 11 minutes |
 | `vf:{uid}` | Wrong-answer counter and lockout | 3 days |
 | `cfg:{KEY}` | Runtime override written by `/set`, takes precedence over the env var | forever |
+| `ask:{chat_id}` | Pending guided input state (command, target key, prompt message id; no message body) | 10 min |
+| `cfm:{chat_id}` | Pending destructive-action confirmation with content digest (checked on confirm) | 2 min |
 | `rl:{uid}` | Rate-limit window counter | ~2 minutes |
 | `kw` / `kwc` | Dynamic keywords / remote wordlist cache | forever / 7 days |
 | `dup:{hash}` | Duplicate-text tracker | 1 day |
@@ -383,7 +390,7 @@ npm test
 | Suite | Coverage |
 |---|---|
 | `tests/run.mjs` | 25 pure `inspect()` cases: forwards, hidden-sender forwards, legacy fields, `via_bot`, media kinds, links and mentions, link allowlist, normalization bypasses, keywords and regex, drop-over-review precedence |
-| `tests/smoke.mjs` | 25-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha + auto-delivery → pass → relay → review → reply → ban → split stats → dynamic keywords → runtime toggle panels |
+| `tests/smoke.mjs` | 33-step end-to-end smoke against a stubbed Telegram API and an in-memory KV: captcha + auto-delivery → pass → relay → review → reply → ban → split stats → dynamic keywords → interactive settings → guided input → destructive-action confirmations |
 
 Run the tests before changing rules, wordlists, or layer order, and keep `inspect()` free of side effects when adding rules.
 
